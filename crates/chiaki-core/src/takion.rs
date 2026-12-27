@@ -50,7 +50,13 @@ use crate::time::{now_ms, now_us};
 // Konstanten (takion.c)
 // ---------------------------------------------------------------------------
 
+/// Receive window advertised to the console. Protocol value, keep as is.
 const TAKION_A_RWND: u32 = 0x19000;
+/// Kernel receive buffer (SO_RCVBUF) requested for the stream socket: 1 MiB.
+/// Deviation from chiaki-ng 1.x, which uses TAKION_A_RWND (100 KiB) here too:
+/// that is less than two 1080p60 frames at 30 Mbit/s, so a Wi-Fi stall followed
+/// by a burst overflows it. chiaki-ng-core (2.0) also asks for 1 MiB.
+const TAKION_SOCKET_RCVBUF: usize = 0x100000;
 const TAKION_OUTBOUND_STREAMS: u16 = 0x64;
 const TAKION_INBOUND_STREAMS: u16 = 0x64;
 
@@ -783,8 +789,7 @@ impl Takion {
         // ---- Socket ----
         let (sock, close_socket) = match sock_ {
             Some(s) => {
-                let rcvbuf_val = TAKION_A_RWND as usize;
-                sock::set_recv_buffer_size(&s, rcvbuf_val)?;
+                sock::raise_recv_buffer_size(&s, TAKION_SOCKET_RCVBUF, TAKION_A_RWND as usize)?;
                 sock::set_dont_fragment(&s, info.ip_dontfrag)?;
                 if info.ip_dontfrag {
                     tracing::info!("Takion enabled Don't Fragment Bit");
@@ -813,11 +818,11 @@ impl Takion {
                     "0.0.0.0:0".parse().unwrap()
                 };
                 let opts = sock::UdpSocketOptions {
-                    recv_buffer_size: Some(TAKION_A_RWND as usize),
                     dont_fragment: info.ip_dontfrag,
                     ..Default::default()
                 };
                 let s = sock::create_udp_socket(bind_addr, &opts)?;
+                sock::raise_recv_buffer_size(&s, TAKION_SOCKET_RCVBUF, TAKION_A_RWND as usize)?;
                 if info.ip_dontfrag {
                     tracing::info!("Takion enabled Don't Fragment Bit");
                 } else {
