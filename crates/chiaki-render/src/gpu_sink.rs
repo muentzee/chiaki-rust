@@ -85,9 +85,51 @@ enum FrameInput {
     RgbaReady,
 }
 
+/// Delays of the most recent frames, in µs.
+#[derive(Default)]
+struct DelayWindow {
+    samples: std::collections::VecDeque<u32>,
+}
+
+impl DelayWindow {
+    const LEN: usize = 600;
+
+    fn push(&mut self, us: u64) {
+        if self.samples.len() == Self::LEN {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(us.min(u32::MAX as u64) as u32);
+    }
+
+    fn summary(&self) -> DelaySummary {
+        if self.samples.is_empty() {
+            return DelaySummary::default();
+        }
+        let mut sorted: Vec<u32> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        DelaySummary {
+            avg_us: (sorted.iter().map(|&v| u64::from(v)).sum::<u64>() / sorted.len() as u64) as u32,
+            p95_us: sorted[(sorted.len() * 95).div_ceil(100) - 1],
+            max_us: sorted[sorted.len() - 1],
+        }
+    }
+}
+
+/// Delay over the last [`DelayWindow::LEN`] frames (all 0 = not measured).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DelaySummary {
+    pub avg_us: u32,
+    pub p95_us: u32,
+    pub max_us: u32,
+}
+
 /// Thread-sichere Zähler des Sinks (für Spike/HUD).
 #[derive(Default)]
 pub struct SinkStats {
+    /// Frame received (see [`GpuSinkHandle::set_received`]) → `Present` returned.
+    present_delay: Mutex<DelayWindow>,
+    /// Frame received → on the screen, as reported by DXGI.
+    screen_delay: Mutex<DelayWindow>,
     pub frames_presented: AtomicU64,
     pub frames_dropped: AtomicU64,
     pub cpu_uploads: AtomicU64,
@@ -126,6 +168,10 @@ pub struct SinkStatsValues {
     pub present_dt_min_us: u32,
     pub present_dt_max_us: u32,
     pub present_jitter_ema_us: u32,
+    /// Frame received → handed to the display system.
+    pub present_delay: DelaySummary,
+    /// Frame received → shown on the screen.
+    pub screen_delay: DelaySummary,
 }
 
 /// Anzeige-Konfiguration des Sinks (beim Session-Start eingefroren).
@@ -163,6 +209,8 @@ struct SinkShared {
     /// Serialisiert CUDA-Interop-Mapping (Media-Thread) gegen das Zeichnen
     /// (Render-Thread) auf der BGRA-Textur.
     interop_lock: Mutex<()>,
+    /// See [`GpuSinkHandle::set_received`]; taken together with the frame.
+    received: Mutex<Option<Instant>>,
     /// settings/vsync: Present mit SyncInterval 1 (Display-Takt) statt 0.
     vsync: AtomicBool,
     /// settings/frame_pacing: Frames am 1/FPS-Takt präsentieren (siehe
@@ -200,6 +248,11 @@ pub struct GpuSinkHandle {
 }
 
 impl GpuSinkHandle {
+    /// When the frame submitted next was completely received (latency stats).
+    pub fn set_received(&self, at: Instant) {
+        *self.shared.received.lock().unwrap() = Some(at);
+    }
+
     /// Neuesten CPU-NV12-Frame ablegen (überschreibt einen älteren).
     pub fn submit_cpu(&self, frame: NV12Frame) {
         if self.shared.stopping.load(Ordering::Relaxed) {
@@ -336,6 +389,8 @@ impl GpuSinkHandle {
             present_dt_min_us: s.present_dt_min_us.load(Ordering::Relaxed),
             present_dt_max_us: s.present_dt_max_us.load(Ordering::Relaxed),
             present_jitter_ema_us: s.present_jitter_ema_us.load(Ordering::Relaxed),
+            present_delay: s.present_delay.lock().unwrap().summary(),
+            screen_delay: s.screen_delay.lock().unwrap().summary(),
         }
     }
 
@@ -390,6 +445,7 @@ impl GpuSink {
             zoom_factor: Mutex::new(0.0),
             slot: Mutex::new(None),
             interop_lock: Mutex::new(()),
+            received: Mutex::new(None),
             vsync: AtomicBool::new(config.vsync),
             paced: AtomicBool::new(config.paced),
             frame_period_us: AtomicU32::new(config.frame_period_us.max(1_000)),
@@ -452,6 +508,8 @@ impl GpuSink {
             present_dt_min_us: s.present_dt_min_us.load(Ordering::Relaxed),
             present_dt_max_us: s.present_dt_max_us.load(Ordering::Relaxed),
             present_jitter_ema_us: s.present_jitter_ema_us.load(Ordering::Relaxed),
+            present_delay: s.present_delay.lock().unwrap().summary(),
+            screen_delay: s.screen_delay.lock().unwrap().summary(),
         }
     }
 
@@ -603,6 +661,8 @@ fn render_thread(
     let mut follow_visible = false;
     let mut overlay_window: Option<HWND> = None;
     // Present-Kadenz-Buchhaltung (Render-Thread-lokal).
+    // Presents not yet reported as shown: (present id, receive time in QPC µs).
+    let mut pending: std::collections::VecDeque<(u32, i64)> = Default::default();
     let mut last_present: Option<Instant> = None;
     let mut present_dt_ema_us: u64 = 0;
     let mut present_jitter_ema_us: u64 = 0;
@@ -660,6 +720,7 @@ fn render_thread(
         // --- Frame verarbeiten (falls einer da ist).
         let mut dirty = false;
         let input = shared.slot.lock().unwrap().take();
+        let received = input.as_ref().and_then(|_| shared.received.lock().unwrap().take());
         match input {
             Some(FrameInput::Cpu(frame)) => {
                 let result = handle_cpu_frame(&shared, state, frame);
@@ -744,6 +805,30 @@ fn render_thread(
             match sys::draw_and_present(&state.d3d, &state.shaders, source, desc, zoom.into(), zoom_factor, sync_interval)
             {
                 Ok(()) => {
+                    if let Some(received) = received {
+                        let delay = received.elapsed();
+                        shared.stats.present_delay.lock().unwrap().push(delay.as_micros() as u64);
+                        if let Some(id) = sys::last_present_id(&state.d3d) {
+                            pending.push_back((id, sys::qpc_us() - delay.as_micros() as i64));
+                        }
+                    }
+                    // Reported some time after the Present, so usually for an earlier frame.
+                    if let Some((id, shown_us)) = sys::last_shown(&state.d3d) {
+                        while pending.front().is_some_and(|p| p.0 <= id) {
+                            let (shown, received_us) = pending.pop_front().expect("checked");
+                            if shown == id && shown_us > received_us {
+                                shared
+                                    .stats
+                                    .screen_delay
+                                    .lock()
+                                    .unwrap()
+                                    .push((shown_us - received_us) as u64);
+                            }
+                        }
+                    }
+                    if pending.len() > 32 {
+                        pending.clear(); // no statistics from this display
+                    }
                     shared.stats.frames_presented.fetch_add(1, Ordering::Relaxed);
                     let us = started.elapsed().as_micros() as u64;
                     shared.stats.last_draw_us.store(us, Ordering::Relaxed);

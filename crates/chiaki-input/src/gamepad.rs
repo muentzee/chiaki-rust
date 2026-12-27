@@ -372,7 +372,9 @@ impl GamepadManager {
     ///
     /// Nur einmal starten; Stop über [`GamepadManager::stop_poll_thread`] oder
     /// durch Droppen des Managers.
-    pub fn spawn_poll_thread<F>(&self, interval_ms: u64, callback: F) -> JoinHandle<()>
+    /// `idle_interval_ms` applies while no gamepad is connected, otherwise
+    /// [`UPDATE_INTERVAL_MS`].
+    pub fn spawn_poll_thread<F>(&self, idle_interval_ms: u64, callback: F) -> JoinHandle<()>
     where
         F: Fn(GamepadEvent) + Send + Sync + 'static,
     {
@@ -390,13 +392,18 @@ impl GamepadManager {
         std::thread::Builder::new()
             .name("chiaki-input-gilrs".into())
             .spawn(move || {
-                let interval = Duration::from_millis(interval_ms.max(1));
+                let idle = Duration::from_millis(idle_interval_ms.max(1));
                 let callback = callback;
                 while manager.running.load(Ordering::Relaxed) {
                     for event in manager.poll() {
                         callback(event);
                     }
-                    std::thread::sleep(interval);
+                    let connected = !manager.infos.lock().expect("infos poisoned").is_empty();
+                    std::thread::sleep(if connected {
+                        Duration::from_millis(UPDATE_INTERVAL_MS)
+                    } else {
+                        idle
+                    });
                 }
                 tracing::debug!("Gamepad-Poll-Thread beendet");
             })

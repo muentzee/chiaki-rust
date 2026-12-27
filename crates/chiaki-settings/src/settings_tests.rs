@@ -171,8 +171,8 @@ fn defaults_match_cxx() {
     assert_eq!(s.display_target_contrast(), 0);
     assert_eq!(s.display_target_peak(), 0);
     assert_eq!(s.audio_volume(), 128);
-    assert_eq!(s.audio_buffer_size(), 9600);
-    assert_eq!(s.audio_buffer_size_default(), 9600);
+    assert_eq!(s.audio_buffer_size(), 5760);
+    assert_eq!(s.audio_buffer_size_default(), 5760);
     assert_eq!(s.wifi_dropped_notif(), 3);
     assert!(!s.port_guessing_enabled());
     assert_eq!(s.port_guess_count(), 75);

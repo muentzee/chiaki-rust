@@ -935,6 +935,35 @@ pub enum ZoomMode {
     Stretch,
 }
 
+/// Performance counter in µs (the clock DXGI reports in).
+pub fn qpc_us() -> i64 {
+    let mut ticks = 0i64;
+    let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+    ticks_to_us(ticks)
+}
+
+fn ticks_to_us(ticks: i64) -> i64 {
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut f = 0i64;
+        let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    });
+    (i128::from(ticks) * 1_000_000 / i128::from(frequency)) as i64
+}
+
+/// Id of the most recent `Present`.
+pub fn last_present_id(d3d: &D3d11) -> Option<u32> {
+    unsafe { d3d.swap_chain.GetLastPresentCount() }.ok()
+}
+
+/// The last present that reached the screen: (present id, time in QPC µs).
+pub fn last_shown(d3d: &D3d11) -> Option<(u32, i64)> {
+    let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+    unsafe { d3d.swap_chain.GetFrameStatistics(&mut stats) }.ok()?;
+    (stats.SyncQPCTime > 0).then(|| (stats.PresentCount, ticks_to_us(stats.SyncQPCTime)))
+}
+
 /// Fullscreen-Dreieck + Letterbox-Viewport + Draw + Present. Läuft
 /// ausschließlich im Render-Thread.
 ///

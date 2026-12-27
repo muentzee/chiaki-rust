@@ -232,6 +232,7 @@ pub(crate) struct VideoSlot {
 const VIDEO_SLOT_CAP: usize = 16;
 
 struct VideoSample {
+    received: std::time::Instant,
     data: Vec<u8>,
     frames_lost: i32,
     frame_recovered: bool,
@@ -1674,6 +1675,7 @@ impl SessionCallbacks for BridgeCallbacks {
         }
         // 1-Slot-Queue: immer nur der letzte Frame (Drop-Oldest).
         self.shared.video_slot.push(VideoSample {
+            received: std::time::Instant::now(),
             data: frame.data.to_vec(),
             frames_lost: frame.frames_lost,
             frame_recovered: frame.frame_recovered,
@@ -2090,6 +2092,9 @@ struct MediaTimings {
                 let frames_before = t.frames;
                 while let Some(sample) = session.shared_video_slot().pop() {
                     let Some(decoder) = decoder.as_mut() else { break };
+                    if let Some(gpu) = session.gpu.as_ref() {
+                        gpu.set_received(sample.received);
+                    }
                     let t0 = std::time::Instant::now();
                     let decoded = decoder.decode_sample(
                         &sample.data,
@@ -2577,7 +2582,7 @@ struct MediaTimings {
                     let sink_line = gpu_handle.as_ref().map(|g| {
                         let s = g.stats_values();
                         format!(
-                            " | Sink: presented {}, uploads {}, d3d11-copies {}, rgba {}, drops {}, too-fast {}, dt-ema {} µs, dt {}..{} µs, jitter-ema {} µs",
+                            " | Sink: presented {}, uploads {}, d3d11-copies {}, rgba {}, drops {}, too-fast {}, dt-ema {} µs, dt {}..{} µs, jitter-ema {} µs, received→present {:?}, received→screen {:?}",
                             s.frames_presented,
                             s.cpu_uploads,
                             s.d3d11_copies,
@@ -2588,6 +2593,8 @@ struct MediaTimings {
                             s.present_dt_min_us,
                             s.present_dt_max_us,
                             s.present_jitter_ema_us,
+                            s.present_delay,
+                            s.screen_delay,
                         )
                     });
                     // Audio-Bilanz (HANDOFF P1): pushed vs. pulled je Fenster.
@@ -3088,7 +3095,7 @@ mod tests {
         // Kapazitätsüberlauf wird Drop-Oldest gezählt.
         let slot = VideoSlot::new();
         for i in 0..8u8 {
-            assert!(slot.push(VideoSample { data: vec![i], frames_lost: 0, frame_recovered: false }));
+            assert!(slot.push(VideoSample { received: std::time::Instant::now(), data: vec![i], frames_lost: 0, frame_recovered: false }));
         }
         for i in 0..8u8 {
             assert_eq!(slot.pop().expect("FIFO-Ordnung").data, vec![i]);
@@ -3098,7 +3105,7 @@ mod tests {
 
         // Überlauf: älteste verworfen, Reihenfolge bleibt, Zähler stimmt.
         for i in 0..(VIDEO_SLOT_CAP + 4) as u8 {
-            slot.push(VideoSample { data: vec![i], frames_lost: 0, frame_recovered: false });
+            slot.push(VideoSample { received: std::time::Instant::now(), data: vec![i], frames_lost: 0, frame_recovered: false });
         }
         assert_eq!(slot.dropped(), 4);
         assert_eq!(slot.pop().unwrap().data, vec![4]);

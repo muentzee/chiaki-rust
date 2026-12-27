@@ -394,10 +394,21 @@ struct InputShared {
     stop: AtomicBool,
 }
 
-/// Interval at which controller changes are picked up.
+/// Interval at which the keyboard is looked at (controllers wake the thread).
 const INPUT_INTERVAL: Duration = Duration::from_millis(4);
-/// At most ~120 state packets per second (motion data changes constantly).
-const SEND_INTERVAL: Duration = Duration::from_millis(8);
+/// Motion data changes constantly: alone it is sent at most ~120 times a
+/// second. Buttons, sticks, triggers and touches never wait for this.
+const MOTION_SEND_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Whether anything but the motion sensors differs.
+fn differs_beyond_motion(a: &ControllerState, b: &ControllerState) -> bool {
+    let mut b = *b;
+    (b.gyro_x, b.gyro_y, b.gyro_z) = (a.gyro_x, a.gyro_y, a.gyro_z);
+    (b.accel_x, b.accel_y, b.accel_z) = (a.accel_x, a.accel_y, a.accel_z);
+    (b.orient_x, b.orient_y, b.orient_z, b.orient_w) =
+        (a.orient_x, a.orient_y, a.orient_z, a.orient_w);
+    *a != b
+}
 
 /// Controllers + keyboard mapping → session. Runs on its own thread so input
 /// latency does not depend on how often the window repaints. Sends on change
@@ -412,8 +423,9 @@ fn input_loop(backend: Backend, shared: Arc<InputShared>) {
     // Per session: a new session starts from a neutral controller.
     let mut last: Option<(u64, ControllerState)> = None;
     let mut last_send = Instant::now();
+    let mut seen = 0;
     while !shared.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(INPUT_INTERVAL);
+        backend.controllers().wait_change(&mut seen, INPUT_INTERVAL);
         let Some(session) = backend.sessions().active().filter(|s| s.is_running()) else {
             last = None;
             std::thread::sleep(Duration::from_millis(20));
@@ -441,7 +453,14 @@ fn input_loop(backend: Backend, shared: Arc<InputShared>) {
             state.right_y = rescale(state.right_y);
         }
         let key = (session.id, state);
-        if last.as_ref() != Some(&key) && last_send.elapsed() >= SEND_INTERVAL {
+        let send = match &last {
+            Some((id, sent)) if *id == key.0 => {
+                differs_beyond_motion(sent, &key.1)
+                    || (*sent != key.1 && last_send.elapsed() >= MOTION_SEND_INTERVAL)
+            }
+            _ => true,
+        };
+        if send {
             last_send = Instant::now();
             session.send_controller_state(&key.1);
             last = Some(key);

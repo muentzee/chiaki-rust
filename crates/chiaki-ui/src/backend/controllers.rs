@@ -5,15 +5,61 @@
 //! Treiber), läuft die UI ohne den jeweiligen Teil weiter.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use chiaki_core::controller::ControllerState;
-use chiaki_input::{combine_states, DualSenseManager, GamepadManager};
+use chiaki_input::{combine_states, DualSenseManager, GamepadEvent, GamepadManager};
 
 use super::events::{UiEvent, UiEventSender};
 
+/// Counts controller changes and wakes whoever waits for the next one.
+#[derive(Default)]
+struct ChangeSignal {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl ChangeSignal {
+    fn notify(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the count differs from `seen` (updated) or `timeout` is over.
+    fn wait(&self, seen: &mut u64, timeout: Duration) {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self
+            .changed
+            .wait_timeout_while(count, timeout, |count| *count == *seen)
+            .unwrap_or_else(|e| e.into_inner());
+        *seen = *count;
+    }
+}
+
+/// Callback for the reader threads: signals every change at once, but passes
+/// state updates on to the UI (which repaints for each) only every 50 ms.
+fn forward_events(
+    events: UiEventSender,
+    signal: Arc<ChangeSignal>,
+) -> impl Fn(GamepadEvent) + Send + Sync + 'static {
+    let last_update: Mutex<Option<Instant>> = Mutex::new(None);
+    move |ev| {
+        signal.notify();
+        if matches!(ev, GamepadEvent::StateUpdated { .. }) {
+            let mut last = last_update.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        events.send(UiEvent::Controller(ev));
+    }
+}
+
 #[derive(Clone)]
 pub struct ControllerHandle {
+    signal: Arc<ChangeSignal>,
     gamepad: Arc<Mutex<Option<GamepadManager>>>,
     dualsense: Arc<Mutex<Option<DualSenseManager>>>,
     stop: Arc<AtomicBool>,
@@ -22,16 +68,18 @@ pub struct ControllerHandle {
 impl ControllerHandle {
     /// Startet beide Manager + Poll-Threads. Fehler werden geloggt und
     /// führen NICHT zum Fehler (UI bleibt lauffähig).
-    pub fn start(events: UiEventSender, poll_interval_ms: u64) -> Self {
+    /// `idle_interval_ms`: polling interval while no controller is connected.
+    pub fn start(events: UiEventSender, idle_interval_ms: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(ChangeSignal::default());
 
         let gamepad = match GamepadManager::new() {
             Ok(m) => {
-                let events = events.clone();
                 // Callback läuft im Poll-Thread: Fn(GamepadEvent).
-                let handle = m.spawn_poll_thread(poll_interval_ms, move |ev| {
-                    events.send(UiEvent::Controller(ev));
-                });
+                let handle = m.spawn_poll_thread(
+                    idle_interval_ms,
+                    forward_events(events.clone(), Arc::clone(&signal)),
+                );
                 // JoinHandle droppen = Thread detachiert; Stop läuft über
                 // stop_poll_thread() (der Thread hält seine eigenen Arc-Klone).
                 std::mem::forget(handle);
@@ -45,10 +93,10 @@ impl ControllerHandle {
 
         let dualsense = match DualSenseManager::new() {
             Ok(m) => {
-                let events = events.clone();
-                let handle = m.spawn_read_thread(poll_interval_ms, move |ev| {
-                    events.send(UiEvent::Controller(ev));
-                });
+                let handle = m.spawn_read_thread(
+                    idle_interval_ms,
+                    forward_events(events, Arc::clone(&signal)),
+                );
                 std::mem::forget(handle);
                 Some(m)
             }
@@ -59,10 +107,17 @@ impl ControllerHandle {
         };
 
         Self {
+            signal,
             gamepad: Arc::new(Mutex::new(gamepad)),
             dualsense: Arc::new(Mutex::new(dualsense)),
             stop,
         }
+    }
+
+    /// Waits for the next controller change after `seen` (start with 0;
+    /// updated), at most `timeout`.
+    pub fn wait_change(&self, seen: &mut u64, timeout: Duration) {
+        self.signal.wait(seen, timeout);
     }
 
     /// Geräteseite (UI: Controller-Liste).
@@ -151,5 +206,31 @@ impl ControllerHandle {
         if let Some(ds) = self.dualsense.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             ds.stop_read_thread();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_ends_with_a_change_or_the_timeout() {
+        let signal = Arc::new(ChangeSignal::default());
+        let mut seen = 0;
+        signal.notify();
+        let t0 = Instant::now();
+        signal.wait(&mut seen, Duration::from_secs(10)); // changed before the wait
+        assert_eq!(seen, 1);
+        let other = Arc::clone(&signal);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            other.notify();
+        });
+        signal.wait(&mut seen, Duration::from_secs(10));
+        assert_eq!(seen, 2);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        thread.join().unwrap();
+        signal.wait(&mut seen, Duration::from_millis(5));
+        assert_eq!(seen, 2);
     }
 }

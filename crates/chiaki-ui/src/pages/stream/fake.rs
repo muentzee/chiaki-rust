@@ -207,12 +207,18 @@ fn replay_file(
         let t0 = Instant::now();
         let frame = match decoder.decode_packet(unit) {
             Ok(Some(frame)) => frame,
-            Ok(None) => continue,
+            Ok(None) => {
+                tracing::info!("Replay: no picture for unit {n} yet");
+                continue;
+            }
             Err(err) => {
                 tracing::warn!("Replay: {err:?}");
                 continue;
             }
         };
+        if let Some(g) = &gpu {
+            g.set_received(t0);
+        }
         match (frame.memory, &gpu) {
             (FrameMemory::D3d11Texture { texture, subresource }, Some(g)) => unsafe {
                 // SAFETY: decoded on the sink's own device.
