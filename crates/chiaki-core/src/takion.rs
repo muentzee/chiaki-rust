@@ -953,7 +953,7 @@ impl Takion {
         let mut buf = [0u8; 0xc + FEEDBACK_STATE_BUF_SIZE_MAX];
         buf[0] = TakionPacketType::FeedbackState as u8;
         buf[1..3].copy_from_slice(&seq_num.to_be_bytes());
-        buf[3] = 0; // TODO
+        buf[3] = 0; // number of states in the packet less one
         // buf[4..8] = 0 (key pos), buf[8..12] = 0 (gmac)
         let buf_sz = if self.shared.version <= 9 {
             crate::feedback::feedback_state_format_v9(&mut buf[0xc..], feedback_state)?;
@@ -991,11 +991,19 @@ impl Takion {
     }
 
     /// Port von `chiaki_takion_send_feedback_history()`.
-    pub fn send_feedback_history(&self, seq_num: u16, payload: &[u8]) -> ChiakiResult<()> {
+    ///
+    /// `event_count` is the number of history events in `payload`.
+    pub fn send_feedback_history(
+        &self,
+        seq_num: u16,
+        event_count: u8,
+        payload: &[u8],
+    ) -> ChiakiResult<()> {
         let mut buf = vec![0u8; 0xc + payload.len()];
         buf[0] = TakionPacketType::FeedbackHistory as u8;
         buf[1..3].copy_from_slice(&seq_num.to_be_bytes());
-        buf[3] = 0; // TODO
+        // Number of events less one: the console adds one back (chiaki-ng bc397a72).
+        buf[3] = event_count.saturating_sub(1);
         // buf[4..8] = 0 (key pos), buf[8..12] = 0 (gmac)
         buf[0xc..].copy_from_slice(payload);
         self.shared.send_feedback_packet(&mut buf)

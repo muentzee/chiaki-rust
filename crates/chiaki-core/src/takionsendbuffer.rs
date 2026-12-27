@@ -26,7 +26,9 @@ pub const TAKION_DATA_RESEND_WAKEUP_TIMEOUT_MS: u64 = TAKION_DATA_RESEND_TIMEOUT
 /// TAKION_DATA_RESEND_TRIES_MAX
 pub const TAKION_DATA_RESEND_TRIES_MAX: u64 = 25;
 /// TAKION_SEND_BUFFER_SIZE (Slots; wird direkt übergeben, kein Exponent)
-pub const TAKION_SEND_BUFFER_SIZE: usize = 16;
+/// Enough for every packet within the console's receive window, so a burst sent
+/// during loss is resent instead of being sent once untracked (chiaki-ng 3e1a24dd).
+pub const TAKION_SEND_BUFFER_SIZE: usize = 1024;
 
 /// Port von `ChiakiTakionSendBufferPacket`.
 #[derive(Clone)]
@@ -120,7 +122,8 @@ impl TakionSendBuffer {
         let mut given_up = Vec::new();
         let mut i = 0;
         while i < self.packets.len() {
-            if now_ms - self.packets[i].last_send_ms > TAKION_DATA_RESEND_TIMEOUT_MS {
+            // saturating: a packet may be pushed after the caller read the clock
+            if now_ms.saturating_sub(self.packets[i].last_send_ms) > TAKION_DATA_RESEND_TIMEOUT_MS {
                 if self.packets[i].tries >= TAKION_DATA_RESEND_TRIES_MAX {
                     tracing::info!(
                         "Hit max retries of {} tries... giving up on packet with seqnum {:#x}",
@@ -328,6 +331,6 @@ mod tests {
         assert_eq!(TAKION_DATA_RESEND_TIMEOUT_MS, 200);
         assert_eq!(TAKION_DATA_RESEND_WAKEUP_TIMEOUT_MS, 100);
         assert_eq!(TAKION_DATA_RESEND_TRIES_MAX, 25);
-        assert_eq!(TAKION_SEND_BUFFER_SIZE, 16);
+        assert_eq!(TAKION_SEND_BUFFER_SIZE, 1024);
     }
 }
