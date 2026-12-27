@@ -24,6 +24,11 @@ struct PacketStatsInner {
     seq_min: u16, // sequence number that was max at the last reset
     seq_max: u16, // currently maximal sequence number
     seq_received: u64, // total received packets since the last reset
+
+    // Video packets since the start; `reset` leaves these alone (the
+    // congestion control resets the others every 200 ms).
+    total_received: u64,
+    total_lost: u64,
 }
 
 impl Default for PacketStats {
@@ -45,6 +50,8 @@ impl PacketStats {
                 seq_min: 0,
                 seq_max: 0,
                 seq_received: 0,
+                total_received: 0,
+                total_lost: 0,
             }),
         }
     }
@@ -60,6 +67,15 @@ impl PacketStats {
         let mut stats = self.lock();
         stats.gen_received += received;
         stats.gen_lost += lost;
+        stats.total_received += received;
+        stats.total_lost += lost;
+    }
+
+    /// Video packets `(received, lost)` since the start, unaffected by resets.
+    /// Counted before error correction; frames that vanish whole are not in it.
+    pub fn video_totals(&self) -> (u64, u64) {
+        let stats = self.lock();
+        (stats.total_received, stats.total_lost)
     }
 
     /// Port von `chiaki_packet_stats_push_seq()`.
@@ -153,6 +169,7 @@ mod tests {
         assert_eq!(stats.get(true), (15, 3));
         // get(true) hat zurückgesetzt
         assert_eq!(stats.get(false), (0, 0));
+        assert_eq!(stats.video_totals(), (15, 3));
     }
 
     #[test]

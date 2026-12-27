@@ -79,8 +79,38 @@ enum SenkushaState {
     ExpectProtocolAck,
     ExpectPong,
     ExpectMtu,
+    /// Connection test: collecting a burst of MTU packets.
+    ExpectTrain,
     ExpectClientMtuCommand,
 }
+
+/// What the connection test measures on top of the normal calibration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinkProbe {
+    /// Pings to send instead of [`SENKUSHA_PING_COUNT_DEFAULT`] (0 = default).
+    pub pings: u16,
+    /// Ask the console for bursts of full-size packets and time them.
+    /// Undocumented use of the MTU command; the console may ignore the count.
+    pub burst: bool,
+    /// End the session after the calibration, without starting the stream.
+    pub calibrate_only: bool,
+}
+
+/// Results of a [`LinkProbe`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinkProbeResult {
+    /// Round trip of every answered ping, in send order.
+    pub rtt_us: Vec<u64>,
+    pub pings_lost: u32,
+    /// Bandwidth from console to PC in kbit/s, if the bursts arrived.
+    pub burst_kbps: Option<u64>,
+}
+
+/// Packets per burst (about 145 KB, like one 1080p60 frame at 70 Mbit/s).
+const BURST_PACKETS: u32 = 100;
+const BURST_ROUNDS: usize = 5;
+/// A burst with fewer packets than this says nothing about the bandwidth.
+const BURST_MIN_PACKETS: u32 = 20;
 
 /// Der vom Recv-Thread (Takion-Callback) und vom run()-Thread geteilte
 /// Zustand (C: state/state_finished/state_failed/should_stop + Zähler hinter
@@ -99,6 +129,16 @@ struct SenkushaSharedState {
     ping_index: u16,
     ping_tag: u32,
     mtu_id: u32,
+    burst: Burst,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Burst {
+    packets: u32,
+    first_us: u64,
+    last_us: u64,
+    /// Bytes on the wire after the first packet.
+    bytes: u64,
 }
 
 type Shared = Arc<(Mutex<SenkushaSharedState>, Condvar)>;
@@ -126,6 +166,8 @@ pub struct SenkushaConnectInfo {
 pub struct Senkusha {
     shared: Shared,
     takion: Option<Takion>,
+    pub probe: LinkProbe,
+    pub probe_result: LinkProbeResult,
 }
 
 impl Default for Senkusha {
@@ -150,10 +192,13 @@ impl Senkusha {
                     ping_test_index: 0,
                     ping_index: 0,
                     mtu_id: 0,
+                    burst: Burst::default(),
                 }),
                 Condvar::new(),
             )),
             takion: None,
+            probe: LinkProbe::default(),
+            probe_result: LinkProbeResult::default(),
         }
     }
 
@@ -300,7 +345,11 @@ impl Senkusha {
 
         tracing::info!("Senkusha successfully received bang");
 
-        let mut err = self.run_rtt_test(0, SENKUSHA_PING_COUNT_DEFAULT, rtt_us);
+        let pings = match self.probe.pings {
+            0 => SENKUSHA_PING_COUNT_DEFAULT,
+            n => n,
+        };
+        let mut err = self.run_rtt_test(0, pings, rtt_us);
         if err != ChiakiError::Success {
             tracing::error!("Senkusha Ping Test failed");
             return Err(err);
@@ -321,6 +370,11 @@ impl Senkusha {
         if err != ChiakiError::Success {
             tracing::error!("Senkusha MTU out test failed");
             return Err(err);
+        }
+
+        // Last, so a console that dislikes it cannot spoil the calibration.
+        if self.probe.burst {
+            self.probe_result.burst_kbps = self.run_burst_test(*mtu_in)?;
         }
 
         // disconnect: Fehler werden ignoriert (C: kein CHECK im disconnect-Pfad)
@@ -455,6 +509,7 @@ impl Senkusha {
             let err = self.wait_state_finished(EXPECT_PONG_TIMEOUT_MS);
 
             if !self.state_finished() {
+                self.probe_result.pings_lost += 1;
                 if err == ChiakiError::Timeout {
                     tracing::error!("Senkusha pong receive timeout");
                 }
@@ -469,6 +524,7 @@ impl Senkusha {
             let delta_us = lock_state(&self.shared).pong_time_us - time_start_us;
             rtt_us_acc += delta_us;
             pings_successful += 1;
+            self.probe_result.rtt_us.push(delta_us);
             tracing::info!("Senkusha received Pong, RTT = {:.3} ms", delta_us as f32 * 0.001);
         }
 
@@ -563,6 +619,47 @@ impl Senkusha {
         *mtu = min;
 
         ChiakiError::Success
+    }
+
+    /// Asks for bursts of `mtu`-sized packets and derives the bandwidth from
+    /// their spacing on arrival. `None` if the console does not send bursts.
+    fn run_burst_test(&mut self, mtu: u32) -> ChiakiResult<Option<u64>> {
+        let mut rates = Vec::new();
+        for round in 0..BURST_ROUNDS {
+            // Ids of the MTU test stay below 100.
+            let id = 1000 + round as u32;
+            {
+                let mut st = lock_state(&self.shared);
+                st.state = SenkushaState::ExpectTrain;
+                st.state_finished = false;
+                st.state_failed = false;
+                st.mtu_id = id;
+                st.burst = Burst::default();
+            }
+            self.send_mtu_command(&SenkushaMtuCommand {
+                id,
+                mtu_req: mtu,
+                num: Some(BURST_PACKETS),
+                ..Default::default()
+            })?;
+            let _ = self.wait_state_finished(400);
+            if self.should_stop() {
+                return Err(ChiakiError::Canceled);
+            }
+            let burst = lock_state(&self.shared).burst;
+            tracing::info!("Burst {round}: {} of {BURST_PACKETS} packets", burst.packets);
+            let span_us = burst.last_us.saturating_sub(burst.first_us);
+            if burst.packets < BURST_MIN_PACKETS || span_us == 0 {
+                if rates.is_empty() {
+                    break; // not supported, don't insist
+                }
+                continue;
+            }
+            rates.push(burst.bytes * 8 * 1000 / span_us);
+        }
+        self.set_state(SenkushaState::Idle);
+        rates.sort_unstable();
+        Ok(rates.get(rates.len() / 2).copied())
     }
 
     /// Port von `senkusha_run_mtu_out_test()`.
@@ -1030,6 +1127,23 @@ fn senkusha_takion_av(shared: &Shared, packet: &AVPacket) {
             st.state_finished = true;
             drop(st);
             notify(shared);
+        }
+        SenkushaState::ExpectTrain => {
+            if !packet.is_video || u32::from(packet.frame_index) != st.mtu_id {
+                return;
+            }
+            if st.burst.packets == 0 {
+                st.burst.first_us = time_us;
+            } else {
+                st.burst.bytes += packet.data.len() as u64 + u64::from(MTU_PING_DATA_ADD) + 3;
+            }
+            st.burst.last_us = time_us;
+            st.burst.packets += 1;
+            if st.burst.packets >= BURST_PACKETS {
+                st.state_finished = true;
+                drop(st);
+                notify(shared);
+            }
         }
         SenkushaState::ExpectMtu => {
             if !packet.is_video || u32::from(packet.frame_index) != st.mtu_id {
@@ -1537,5 +1651,151 @@ mod tests {
         assert!(senkusha.should_stop());
         // wait kehrt sofort mit SUCCESS zurück (Prädikat), Flow mappt auf Canceled
         assert_eq!(senkusha.wait_state_finished(10_000), ChiakiError::Success);
+    }
+
+    /// Just enough of a console for the calibration: connects, echoes pings
+    /// (dropping every `drop_every`th) and answers MTU requests, bursts
+    /// included if `bursts`, one packet per `gap_us`.
+    fn mock_console(sock: UdpSocket, drop_every: u32, bursts: bool, gap_us: u64) {
+        use prost::Message as _;
+        const TAG: u32 = 0x1234;
+        let mut client = None;
+        let mut client_tag = [0u8; 4];
+        let (mut seq, mut video_index, mut pings) = (TAG, 0u16, 0u32);
+        let mut buf = [0u8; 2048];
+        let control = |tag: &[u8; 4], chunk: u8, flags: u8, payload: &[u8]| {
+            let mut m = vec![0u8];
+            m.extend(tag);
+            m.extend([0; 8]);
+            m.extend([chunk, flags]);
+            m.extend((payload.len() as u16 + 4).to_be_bytes());
+            m.extend(payload);
+            m
+        };
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let client = *client.get_or_insert(from);
+            let send = |m: &[u8]| sock.send_to(m, client).unwrap();
+            let p = &buf[..n];
+            if p[0] & 0xf == 3 {
+                pings += 1;
+                // Only the small pings of the round-trip test are dropped.
+                if drop_every == 0 || n > 0x224 || pings % drop_every != 0 {
+                    send(p);
+                }
+                continue;
+            }
+            if p[0] != 0 {
+                continue;
+            }
+            let (chunk, payload) = (p[0xd], &p[0x11..]);
+            match chunk {
+                1 => {
+                    client_tag.copy_from_slice(&payload[..4]);
+                    let mut ack = TAG.to_be_bytes().to_vec();
+                    ack.extend(0x19000u32.to_be_bytes());
+                    ack.extend([0, 0x64, 0, 0x64]);
+                    ack.extend(TAG.to_be_bytes());
+                    ack.extend([7; 0x20]);
+                    send(&control(&client_tag, 2, 0, &ack));
+                }
+                0xa => {
+                    send(&control(&client_tag, 0xb, 0, &[]));
+                }
+                0 => {
+                    let mut ack = payload[..4].to_vec();
+                    ack.extend([0, 1, 0x90, 0, 0, 0, 0, 0]);
+                    send(&control(&client_tag, 3, 0, &ack));
+                    let msg = decode_takion_message(&payload[9..]).unwrap();
+                    let mut reply = None;
+                    match takion_message::PayloadType::try_from(msg.r#type).unwrap() {
+                        takion_message::PayloadType::Takionprotocolrequest => {
+                            reply = Some(TakionMessage {
+                                r#type: takion_message::PayloadType::Takionprotocolrequestack as i32,
+                                takion_protocol_request_ack: Some(Default::default()),
+                                ..Default::default()
+                            });
+                        }
+                        takion_message::PayloadType::Big => {
+                            reply = Some(TakionMessage {
+                                r#type: takion_message::PayloadType::Bang as i32,
+                                bang_payload: Some(Default::default()),
+                                ..Default::default()
+                            });
+                        }
+                        takion_message::PayloadType::Disconnect => return,
+                        takion_message::PayloadType::Senkusha => {
+                            let s = msg.senkusha_payload.clone().unwrap();
+                            if s.client_mtu_command.is_some() {
+                                reply = Some(msg);
+                            } else if let Some(mtu) = s.mtu_command {
+                                let count = if bursts { mtu.num.unwrap_or(1) } else { 1 };
+                                let start = now_us();
+                                for i in 0..count {
+                                    let mut m = vec![0u8; (mtu.mtu_req - MTU_UDP_PACKET_ADD) as usize];
+                                    let av = AVPacket {
+                                        is_video: true,
+                                        packet_index: video_index,
+                                        frame_index: mtu.id as u16,
+                                        units_in_frame_total: 1,
+                                        ..Default::default()
+                                    };
+                                    v7_av_packet_format_header(&mut m, &av).unwrap();
+                                    video_index = video_index.wrapping_add(1);
+                                    while now_us() < start + u64::from(i) * gap_us {
+                                        std::hint::spin_loop();
+                                    }
+                                    send(&m);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(reply) = reply {
+                        let mut data = seq.to_be_bytes().to_vec();
+                        data.extend([0, 1, 0, 0, 0]);
+                        data.extend(reply.encode_to_vec());
+                        send(&control(&client_tag, 0, 1, &data));
+                        seq = seq.wrapping_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Port 9297 is fixed, so both cases run in one test.
+    #[test]
+    fn link_probe_against_mock_console() {
+        let Ok(sock) = UdpSocket::bind(("127.0.0.1", SENKUSHA_PORT)) else {
+            eprintln!("port {SENKUSHA_PORT} is taken, skipping");
+            return;
+        };
+        let run = |drop_every: u32, bursts: bool| {
+            let server = sock.try_clone().unwrap();
+            // 1454 bytes every 100 us = 116 Mbit/s
+            let console = std::thread::spawn(move || mock_console(server, drop_every, bursts, 100));
+            let mut senkusha = Senkusha::new();
+            senkusha.probe = LinkProbe { pings: 20, burst: true, calibrate_only: true };
+            let info = SenkushaConnectInfo {
+                host: "127.0.0.1:0".parse().unwrap(),
+                enable_dualsense: true,
+            };
+            let (mut mtu_in, mut mtu_out, mut rtt) = (0, 0, 0);
+            senkusha.run(&info, &mut mtu_in, &mut mtu_out, &mut rtt, None).unwrap();
+            console.join().unwrap();
+            assert_eq!((mtu_in, mtu_out), (1454, 1454));
+            senkusha.probe_result
+        };
+
+        let good = run(0, true);
+        println!("{good:?}");
+        assert_eq!((good.rtt_us.len(), good.pings_lost), (20, 0));
+        let kbps = good.burst_kbps.expect("bursts were sent");
+        assert!((90_000..150_000).contains(&kbps), "{kbps} kbit/s");
+
+        let bad = run(10, false);
+        assert_eq!((bad.rtt_us.len(), bad.pings_lost), (18, 2));
+        assert_eq!(bad.burst_kbps, None, "one packet is no burst");
     }
 }

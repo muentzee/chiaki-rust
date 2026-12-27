@@ -825,6 +825,7 @@ pub struct SessionManager {
     /// Shared-State der zuletzt gestoppten Session — [`Self::wait_stopped`]
     /// wartet hierauf (App-Ende: Teardown abwarten, siehe Modul-Doku).
     stopping: Arc<Mutex<Option<Arc<SessionShared>>>>,
+    nettest: super::nettest::NetTestHandle,
 }
 
 impl SessionManager {
@@ -835,6 +836,7 @@ impl SessionManager {
     ) -> Self {
         Self {
             settings,
+            nettest: super::nettest::NetTestHandle::new(events.clone()),
             events,
             current: Arc::new(Mutex::new(None)),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -852,6 +854,36 @@ impl SessionManager {
 
     fn feedback_sink(&self) -> Option<FeedbackSink> {
         lock(self.feedback.lock()).clone()
+    }
+
+    pub fn nettest(&self) -> &super::nettest::NetTestHandle {
+        &self.nettest
+    }
+
+    /// Starts the connection test: 1080p60 in the codec the user streams with.
+    /// The console allows one session at a time, so not during a stream.
+    pub fn start_nettest(&self, request: ConnectRequest) -> Result<(), &'static str> {
+        if self.active().is_some_and(|a| a.is_running()) {
+            return Err("串流進行中，先結束串流再測試。");
+        }
+        let (waker, wake_request) = (self.clone(), request.clone());
+        let settings = self.settings.clone();
+        self.nettest.start(
+            request.ps5,
+            move || waker.wake_before_session(&wake_request),
+            move |kbps| {
+                let mut info = build_connect_info(&request, &lock(settings.lock()))
+                    .map_err(|err| format!("設定無法使用：{err}"))?;
+                if request.ps5 {
+                    info.video_profile.width = 1920;
+                    info.video_profile.height = 1080;
+                }
+                info.video_profile.max_fps = 60;
+                info.video_profile.bitrate = kbps;
+                Ok(info)
+            },
+        );
+        Ok(())
     }
 
     /// Handle der aktiven Session (falls vorhanden).
@@ -888,6 +920,7 @@ impl SessionManager {
     /// kommen über den UiEvent-Stream.
     pub fn connect(&self, request: ConnectRequest) -> ChiakiResult<ActiveSession> {
         self.stop_current();
+        self.nettest.cancel_and_wait(Duration::from_secs(8));
 
         // Wake vor Session-Start (C++ connectToHost-Standby-Zweig): meldet
         // Discovery den Host im Standby, wird er aufgeweckt und auf Ready
@@ -1185,6 +1218,7 @@ impl SessionManager {
     /// PSN-Holepunch-Connect-Phase (noch keine ActiveSession), wird diese —
     /// wie im C++ `psnCancel` — per `main_thread_cancel` abgebrochen.
     pub fn stop_current(&self) {
+        self.nettest.cancel();
         if let Some(holepunch) = lock(self.pending_holepunch.lock()).take() {
             // C++ psnCancel(true): Cancel-Flags + WebSocket-Thread stoppen.
             holepunch.main_thread_cancel(true);

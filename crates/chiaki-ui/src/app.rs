@@ -93,6 +93,9 @@ impl AppShell {
             .unwrap_or(false)
         {
             Route::Stream(HostId::Address { host: "Fake stream".into() })
+        } else if std::env::var_os("CHIAKI_UI_FAKE_NETTEST").is_some() {
+            backend.sessions().nettest().show_sample();
+            Route::Settings
         } else {
             Route::Home
         };
@@ -270,6 +273,7 @@ impl AppShell {
                 UiEvent::HostFound(_)
                 | UiEvent::HostRemoved { .. }
                 | UiEvent::HostsChanged
+                | UiEvent::NetTest
                 | UiEvent::Regist(_) => {
                     // Seiten lesen discovery.hosts() direkt beim Render —
                     // hier reicht ein Notify.

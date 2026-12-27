@@ -79,6 +79,8 @@ pub struct SettingsUiState {
     pub capture_focus: FocusHandle,
     /// Stream-Kategorie: Settings für PS4 (false) oder PS5 (true).
     pub stream_target_ps5: bool,
+    /// Address of the console for the connection test (`None` = first one).
+    pub nettest_addr: Option<String>,
     /// Video/Rendering-Fine-Tuning: „Erweitert“-Sektionen ausgeklappt.
     pub advanced_open: bool,
     /// Manueller Host (Consoles): Eingaben.
@@ -115,6 +117,7 @@ impl SettingsUiState {
             key_capture: None,
             capture_focus: cx.focus_handle(),
             stream_target_ps5: true,
+            nettest_addr: None,
             advanced_open: false,
             manual_ip: String::new(),
             manual_mac: String::new(),
@@ -136,7 +139,10 @@ impl SettingsUiState {
 fn ensure_state(cx: &mut Context<AppShell>) {
     if !cx.has_global::<SettingsUiState>() {
         let shell = cx.entity().downgrade();
-        let state = SettingsUiState::new(shell, cx);
+        let mut state = SettingsUiState::new(shell, cx);
+        if std::env::var_os("CHIAKI_UI_FAKE_NETTEST").is_some() {
+            state.category = 2;
+        }
         cx.set_global(state);
     }
 }
@@ -685,6 +691,15 @@ pub(crate) fn action_row(
             )
             .into_any_element(),
     )
+}
+
+/// Label on the left, a read-only value on the right.
+pub(crate) fn value_row(label: &str, value: &str, tags: &str) -> SRow {
+    let text = div()
+        .text_size(px(theme::SIZE_CAPTION))
+        .text_color(theme::TEXT_SECONDARY)
+        .child(value.to_string());
+    row(label, None, &format!("{value} {tags}"), true, text.into_any_element())
 }
 
 /// Info-Row: nur Text (Hinweise, Pfade, Erklärungen) — wie `SInfoRow`.
