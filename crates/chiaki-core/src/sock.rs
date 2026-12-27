@@ -350,6 +350,21 @@ mod tests {
         assert_eq!(kept_new, PACKETS);
     }
 
+    /// Ten 1080p60 frames at 100 Mbit/s (a 160 ms stall) need 4 MiB.
+    #[test]
+    #[cfg(windows)]
+    fn four_mib_survives_ten_frame_burst_at_100_mbit() {
+        const PACKETS: usize = 10 * 150;
+        let kept = [0x100000, 0x400000].map(|size| {
+            let sock = create_udp_socket(any_v4(), &UdpSocketOptions::default()).unwrap();
+            raise_recv_buffer_size(&sock, size, 0x19000).unwrap();
+            survivors_of_burst(&sock, PACKETS)
+        });
+        println!("burst of {PACKETS}: 1 MiB kept {}, 4 MiB kept {}", kept[0], kept[1]);
+        assert!(kept[0] < PACKETS);
+        assert_eq!(kept[1], PACKETS);
+    }
+
     #[test]
     fn raise_recv_buffer_size_never_shrinks() {
         let sock = create_udp_socket(any_v4(), &UdpSocketOptions::default()).unwrap();

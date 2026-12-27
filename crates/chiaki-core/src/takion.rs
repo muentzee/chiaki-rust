@@ -52,11 +52,12 @@ use crate::time::{now_ms, now_us};
 
 /// Receive window advertised to the console. Protocol value, keep as is.
 const TAKION_A_RWND: u32 = 0x19000;
-/// Kernel receive buffer (SO_RCVBUF) requested for the stream socket: 1 MiB.
+/// Kernel receive buffer (SO_RCVBUF) requested for the stream socket: 4 MiB,
+/// about 0.3 s of video at 100 Mbit/s (208 KB per 1080p60 frame).
 /// Deviation from chiaki-ng 1.x, which uses TAKION_A_RWND (100 KiB) here too:
 /// that is less than two 1080p60 frames at 30 Mbit/s, so a Wi-Fi stall followed
-/// by a burst overflows it. chiaki-ng-core (2.0) also asks for 1 MiB.
-const TAKION_SOCKET_RCVBUF: usize = 0x100000;
+/// by a burst overflows it. chiaki-ng-core (2.0) asks for 1 MiB.
+const TAKION_SOCKET_RCVBUF: usize = 0x400000;
 const TAKION_OUTBOUND_STREAMS: u16 = 0x64;
 const TAKION_INBOUND_STREAMS: u16 = 0x64;
 
