@@ -41,7 +41,7 @@ pub(crate) fn sections(
 
     let out_current = s.audio_out_device();
     let in_current = s.audio_in_device();
-    let buffer_raw = s.audio_buffer_size_raw();
+
     let buffer = s.audio_buffer_size();
     let volume = s.audio_volume();
     let mic_unmuted = s.start_mic_unmuted();
@@ -101,7 +101,7 @@ pub(crate) fn sections(
         Some("Smaller = lower latency, more prone to crackling"),
         "buffer latency delay",
         true,
-        (if buffer_raw != 0 { buffer_raw } else { 9600 }) as f64 / 1920.0,
+        buffer as f64 / 1920.0,
         1.0,
         10.0,
         1.0,

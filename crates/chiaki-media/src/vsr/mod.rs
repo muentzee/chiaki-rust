@@ -1612,6 +1612,7 @@ mod tests {
             width: w,
             height: h,
             format: crate::decoder::FrameFormat::Nv12,
+            full_range: false,
             planes: [
                 Plane {
                     data: base,

@@ -255,6 +255,11 @@ impl StreamConnection {
         }
     }
 
+    /// Video packets `(received, lost)` before error correction.
+    pub fn video_packet_totals(&self) -> (u64, u64) {
+        self.shared.packet_stats.video_totals()
+    }
+
     /// Port von `chiaki_stream_connection_stop()`: setzt should_stop und weckt
     /// den run()-Thread. Kann aus jedem Thread gerufen werden.
     pub fn stop(&self) {

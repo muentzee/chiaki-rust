@@ -50,7 +50,14 @@ use crate::time::{now_ms, now_us};
 // Konstanten (takion.c)
 // ---------------------------------------------------------------------------
 
+/// Receive window advertised to the console. Protocol value, keep as is.
 const TAKION_A_RWND: u32 = 0x19000;
+/// Kernel receive buffer (SO_RCVBUF) requested for the stream socket: 4 MiB,
+/// about 0.3 s of video at 100 Mbit/s (208 KB per 1080p60 frame).
+/// Deviation from chiaki-ng 1.x, which uses TAKION_A_RWND (100 KiB) here too:
+/// that is less than two 1080p60 frames at 30 Mbit/s, so a Wi-Fi stall followed
+/// by a burst overflows it. chiaki-ng-core (2.0) asks for 1 MiB.
+const TAKION_SOCKET_RCVBUF: usize = 0x400000;
 const TAKION_OUTBOUND_STREAMS: u16 = 0x64;
 const TAKION_INBOUND_STREAMS: u16 = 0x64;
 
@@ -783,8 +790,7 @@ impl Takion {
         // ---- Socket ----
         let (sock, close_socket) = match sock_ {
             Some(s) => {
-                let rcvbuf_val = TAKION_A_RWND as usize;
-                sock::set_recv_buffer_size(&s, rcvbuf_val)?;
+                sock::raise_recv_buffer_size(&s, TAKION_SOCKET_RCVBUF, TAKION_A_RWND as usize)?;
                 sock::set_dont_fragment(&s, info.ip_dontfrag)?;
                 if info.ip_dontfrag {
                     tracing::info!("Takion enabled Don't Fragment Bit");
@@ -813,11 +819,11 @@ impl Takion {
                     "0.0.0.0:0".parse().unwrap()
                 };
                 let opts = sock::UdpSocketOptions {
-                    recv_buffer_size: Some(TAKION_A_RWND as usize),
                     dont_fragment: info.ip_dontfrag,
                     ..Default::default()
                 };
                 let s = sock::create_udp_socket(bind_addr, &opts)?;
+                sock::raise_recv_buffer_size(&s, TAKION_SOCKET_RCVBUF, TAKION_A_RWND as usize)?;
                 if info.ip_dontfrag {
                     tracing::info!("Takion enabled Don't Fragment Bit");
                 } else {
@@ -948,7 +954,7 @@ impl Takion {
         let mut buf = [0u8; 0xc + FEEDBACK_STATE_BUF_SIZE_MAX];
         buf[0] = TakionPacketType::FeedbackState as u8;
         buf[1..3].copy_from_slice(&seq_num.to_be_bytes());
-        buf[3] = 0; // TODO
+        buf[3] = 0; // number of states in the packet less one
         // buf[4..8] = 0 (key pos), buf[8..12] = 0 (gmac)
         let buf_sz = if self.shared.version <= 9 {
             crate::feedback::feedback_state_format_v9(&mut buf[0xc..], feedback_state)?;
@@ -986,11 +992,19 @@ impl Takion {
     }
 
     /// Port von `chiaki_takion_send_feedback_history()`.
-    pub fn send_feedback_history(&self, seq_num: u16, payload: &[u8]) -> ChiakiResult<()> {
+    ///
+    /// `event_count` is the number of history events in `payload`.
+    pub fn send_feedback_history(
+        &self,
+        seq_num: u16,
+        event_count: u8,
+        payload: &[u8],
+    ) -> ChiakiResult<()> {
         let mut buf = vec![0u8; 0xc + payload.len()];
         buf[0] = TakionPacketType::FeedbackHistory as u8;
         buf[1..3].copy_from_slice(&seq_num.to_be_bytes());
-        buf[3] = 0; // TODO
+        // Number of events less one: the console adds one back (chiaki-ng bc397a72).
+        buf[3] = event_count.saturating_sub(1);
         // buf[4..8] = 0 (key pos), buf[8..12] = 0 (gmac)
         buf[0xc..].copy_from_slice(payload);
         self.shared.send_feedback_packet(&mut buf)

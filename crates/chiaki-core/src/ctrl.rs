@@ -997,7 +997,7 @@ impl CtrlThread {
              RP-ClientType: 11\r\n\
              RP-OSType: {ostype_b64}\r\n\
              RP-ConPath: 1\r\n\
-             {bitrate_hdr}{streaming_type_hdr}\
+             {pad_proc_hdr}{bitrate_hdr}{streaming_type_hdr}\
              \r\n",
             path = path,
             hostname = self.shared.hostname,
@@ -1006,6 +1006,9 @@ impl CtrlThread {
             rp_version = rp_version,
             did_b64 = did_b64,
             ostype_b64 = ostype_b64,
+            // Without it a PS5 sends some adaptive trigger effects (such as Bow) in a form
+            // the controller doesn't apply (chiaki-ng 27ab96fd).
+            pad_proc_hdr = if self.shared.target.is_ps5() { "RP-PadProcNo: 3\r\n" } else { "" },
             bitrate_hdr = bitrate_hdr,
             streaming_type_hdr = streaming_type_hdr,
         );
@@ -1397,7 +1400,8 @@ impl CtrlThread {
     /// RUDP: chiaki_rudp_send_ctrl_message, ctrl.c:674-689).
     fn message_send(&mut self, msg_type: u16, payload: &[u8]) -> ChiakiResult<()> {
         tracing::trace!("Ctrl sending message type {msg_type:#x}, size {}", payload.len());
-        if !payload.is_empty() {
+        // The login PIN reply carries the PIN in plain text: keep it out of the logs.
+        if !payload.is_empty() && msg_type != CtrlMessageType::LoginPinRep as u16 {
             tracing::trace!("Ctrl send payload: {:02x?}", payload);
         }
 
@@ -2212,6 +2216,7 @@ mod tests {
             // target >= PS4_10 -> StartBitrate da (4 verschlüsselte NULs)
             assert!(req.contains("RP-StartBitrate: "));
             assert!(!req.contains("RP-StreamingType: ")); // kein PS5
+            assert!(!req.contains("RP-PadProcNo"));
 
             // --- HTTP-Response mit RP-Server-Type (2 = PS5-ähnlich; hier nur
             //     Prototyp — die Downgrade-Logik läuft in der Session) ---

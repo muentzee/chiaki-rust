@@ -301,7 +301,8 @@ impl<T> ReorderQueue<T> {
         let (was_set, user) = {
             let entry_idx = self.idx(seq_num);
             let entry = &mut self.queue[entry_idx];
-            (entry.set, entry.user.take())
+            // Also clear `set`: a dropped entry left set blocks its slot (chiaki-ng 727917c0).
+            (std::mem::replace(&mut entry.set, false), entry.user.take())
         };
         if !was_set {
             return;
@@ -526,6 +527,16 @@ mod tests {
     // Ergänzende Tests (peek/drop_at/fini-Drop), analog zur C-Semantik.
 
     #[test]
+    fn dropped_slot_accepts_the_packet_again() {
+        let mut queue: ReorderQueue<u64> = ReorderQueue::new(4, 100, SeqNumSize::Num16).unwrap();
+        queue.push(101, 1);
+        queue.push(102, 2);
+        queue.drop_at(1);
+        queue.push(101, 3);
+        assert_eq!(queue.peek(1).map(|(n, u)| (n, *u)), Some((101, 3)));
+    }
+
+    #[test]
     fn peek_and_drop_at() {
         let mut queue = ReorderQueue::new(3, 100, SeqNumSize::Num16).unwrap();
         queue.push(100, 10u64);
@@ -555,11 +566,11 @@ mod tests {
         assert!(queue.peek(0).is_none());
         assert_eq!(*dropped.lock().unwrap(), vec![(100, 11)]);
 
-        // drop_at am letzten Index reduziert count (Lücken bei 101 bleiben,
-        // sind aber nicht mehr Teil der Zählung, da 102 das Fenster-Ende war)
+        // Dropping the last index shrinks count to the last set entry: 101 is a gap and
+        // 100 was dropped above, so nothing is left.
         queue.drop_at(2);
         assert_eq!(*dropped.lock().unwrap(), vec![(100, 11), (102, 12)]);
-        assert_eq!(queue.count(), 1);
+        assert_eq!(queue.count(), 0);
 
         // pull liefert weiterhin nichts, da der Kopf (100) gelöscht wurde
         assert!(queue.pull().is_none());

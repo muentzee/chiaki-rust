@@ -87,7 +87,7 @@ use chiaki_core::controller::{
 };
 use chiaki_core::orientation::{self, AccelNewZero, OrientationTracker};
 
-use crate::gamepad::{DeviceId, GamepadEvent, GamepadDeviceInfo, UPDATE_INTERVAL_MS};
+use crate::gamepad::{DeviceId, GamepadEvent, GamepadDeviceInfo};
 use crate::InputError;
 
 /// PS_TOUCHPAD_MAXX/Y aus controllermanager.h — Koordinaten, die die Konsole
@@ -1029,6 +1029,30 @@ pub struct DualSenseManager {
     running: Arc<AtomicBool>,
 }
 
+/// Pause between two looks at the queued input reports (a pad sends one every
+/// 4 ms over USB).
+const READ_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+/// How often to look for newly connected pads while there is none.
+const RESCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Applies all queued reports, oldest first. Windows queues up to 64 of them:
+/// leaving some behind means every later input arrives that much later.
+/// Returns whether the state changed.
+fn apply_queued_reports<E>(
+    core: &mut DeviceCore,
+    mut read: impl FnMut() -> Result<Option<Vec<u8>>, E>,
+) -> Result<bool, E> {
+    let mut changed = false;
+    // Bounded, so that a device that never runs dry cannot block the others.
+    for _ in 0..128 {
+        match read()? {
+            Some(report) => changed |= core.apply_report(&report),
+            None => break,
+        }
+    }
+    Ok(changed)
+}
+
 impl DualSenseManager {
     pub fn new() -> Result<Self, NativeError> {
         Ok(DualSenseManager {
@@ -1038,17 +1062,17 @@ impl DualSenseManager {
         })
     }
 
-    fn open_all(&self, events: &mut Vec<GamepadEvent>) {
+    fn open_all(&self, api: &HidApi, events: &mut Vec<GamepadEvent>) {
         let mut devices = self.devices.lock().expect("ds devices poisoned");
         let mut open_paths: Vec<String> = devices
             .iter()
             .map(|d| d.dev.info.path.clone())
             .collect();
-        for info in self.api.device_list().filter_map(SonyDeviceInfo::from_hid) {
+        for info in api.device_list().filter_map(SonyDeviceInfo::from_hid) {
             if open_paths.contains(&info.path) {
                 continue;
             }
-            match DualSenseDevice::open(&self.api, &info) {
+            match DualSenseDevice::open(api, &info) {
                 Ok(dev) => {
                     let device_id = info.device_id();
                     let gamepad_info = info.gamepad_info();
@@ -1074,14 +1098,19 @@ impl DualSenseManager {
     /// (UPDATE_INTERVAL_MS). Liefert GamepadEvents.
     pub fn poll(&self) -> Vec<GamepadEvent> {
         let mut events = Vec::new();
-        self.open_all(&mut events);
+        self.open_all(&self.api, &mut events);
+        self.read_all(&mut events);
+        events
+    }
 
+    /// Reads everything the open pads have sent, without waiting.
+    fn read_all(&self, events: &mut Vec<GamepadEvent>) {
         let mut devices = self.devices.lock().expect("ds devices poisoned");
         let mut dead: Vec<usize> = Vec::new();
         for (idx, managed) in devices.iter_mut().enumerate() {
-            let report = match managed.dev.read_input(UPDATE_INTERVAL_MS as i32) {
-                Ok(Some(r)) => r,
-                Ok(None) => continue,
+            let ManagedDevice { dev, core, .. } = managed;
+            let changed = match apply_queued_reports(core, || dev.read_input(0)) {
+                Ok(changed) => changed,
                 Err(e) => {
                     tracing::warn!(
                         "Sony-Controller {:?} Fehler beim Lesen: {} — entferne Gerät",
@@ -1092,7 +1121,7 @@ impl DualSenseManager {
                     continue;
                 }
             };
-            if managed.core.apply_report(&report) {
+            if changed {
                 events.push(GamepadEvent::StateUpdated {
                     device: managed.device_id.clone(),
                     state: managed.core.state,
@@ -1103,11 +1132,11 @@ impl DualSenseManager {
             let removed = devices.remove(idx);
             events.push(GamepadEvent::Disconnected(removed.device_id));
         }
-        events
     }
 
     /// Port des QTimer-Loops: Lese-Thread für alle nativen Geräte.
-    pub fn spawn_read_thread<F>(&self, interval_ms: u64, callback: F) -> JoinHandle<()>
+    /// `idle_interval_ms` applies while no pad is connected.
+    pub fn spawn_read_thread<F>(&self, idle_interval_ms: u64, callback: F) -> JoinHandle<()>
     where
         F: Fn(GamepadEvent) + Send + Sync + 'static,
     {
@@ -1121,13 +1150,27 @@ impl DualSenseManager {
         std::thread::Builder::new()
             .name("chiaki-input-dualsense".into())
             .spawn(move || {
-                let interval = std::time::Duration::from_millis(interval_ms.max(1));
+                let idle = std::time::Duration::from_millis(idle_interval_ms.max(1));
                 let callback = callback;
+                let mut events = manager.poll();
+                let mut scanned = std::time::Instant::now();
                 while manager.running.load(Ordering::Relaxed) {
-                    for event in manager.poll() {
+                    for event in events.drain(..) {
                         callback(event);
                     }
-                    std::thread::sleep(interval);
+                    let connected =
+                        !manager.devices.lock().expect("ds devices poisoned").is_empty();
+                    // Not while the lock is held: rumble and triggers need it too.
+                    std::thread::sleep(if connected { READ_INTERVAL } else { idle });
+                    if !connected && scanned.elapsed() >= RESCAN_INTERVAL {
+                        // `api` only knows the devices from when it was created.
+                        match HidApi::new() {
+                            Ok(api) => manager.open_all(&api, &mut events),
+                            Err(err) => tracing::debug!("HID rescan failed: {err}"),
+                        }
+                        scanned = std::time::Instant::now();
+                    }
+                    manager.read_all(&mut events);
                 }
                 tracing::debug!("DualSense-Lese-Thread beendet");
             })
@@ -2000,6 +2043,89 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(player.frames_pushed() >= 10);
         player.close();
+    }
+
+    #[test]
+    fn queued_reports_are_all_applied() {
+        let mut queue: std::collections::VecDeque<Vec<u8>> = (0..64u8)
+            .map(|i| {
+                let mut data = vec![0u8; USB_PACKET_LENGTH];
+                data[0] = 0x01;
+                data[1] = i;
+                data
+            })
+            .collect();
+        let mut core = DeviceCore::new(SonyKind::DualSense);
+        let changed = apply_queued_reports(&mut core, || Ok::<_, ()>(queue.pop_front()));
+        assert_eq!(changed, Ok(true));
+        assert_eq!(core.state.left_x, stick_to_i16(63), "the newest report counts");
+        assert_eq!(apply_queued_reports(&mut core, || Err::<Option<Vec<u8>>, _>(())), Err(()));
+    }
+
+    /// How old a report is when it reaches the state, with a simulated pad
+    /// (250 reports/s) behind a queue like the one of Windows (64, drops the
+    /// oldest): reading one report every 50 ms against [`apply_queued_reports`].
+    #[test]
+    #[ignore = "timing measurement, run with --nocapture"]
+    fn measure_report_age() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+        for read_all in [false, true] {
+            let queue = Arc::new(Mutex::new(VecDeque::<(Instant, Vec<u8>)>::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let producer = {
+                let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let start = Instant::now();
+                    for n in 1u32.. {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let due = start + Duration::from_millis(4) * n;
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                        let mut data = vec![0u8; USB_PACKET_LENGTH];
+                        data[0] = 0x01;
+                        data[1] = n as u8;
+                        let mut queue = queue.lock().unwrap();
+                        if queue.len() == 64 {
+                            queue.pop_front();
+                        }
+                        queue.push_back((Instant::now(), data));
+                    }
+                })
+            };
+            let mut core = DeviceCore::new(SonyKind::DualSense);
+            let mut ages = Vec::new();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(8) {
+                let mut newest = None;
+                let mut read = || {
+                    let (at, data) = queue.lock().unwrap().pop_front()?;
+                    newest = Some(at);
+                    Some(data)
+                };
+                if read_all {
+                    apply_queued_reports(&mut core, || Ok::<_, ()>(read())).unwrap();
+                } else if let Some(data) = read() {
+                    core.apply_report(&data);
+                }
+                // The queue needs a moment to fill up.
+                if let (Some(at), true) = (newest, start.elapsed() > Duration::from_secs(2)) {
+                    ages.push(at.elapsed().as_secs_f64() * 1000.0);
+                }
+                std::thread::sleep(if read_all { READ_INTERVAL } else { Duration::from_millis(50) });
+            }
+            stop.store(true, Ordering::Relaxed);
+            producer.join().unwrap();
+            ages.sort_by(f64::total_cmp);
+            println!(
+                "read_all={read_all}: {} reads, age avg {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+                ages.len(),
+                ages.iter().sum::<f64>() / ages.len() as f64,
+                ages[ages.len() * 95 / 100],
+                ages[ages.len() - 1]
+            );
+        }
     }
 
     // Hilfs-Stub für State-Tests ohne echtes Gerät ist nicht nötig — die

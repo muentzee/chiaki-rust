@@ -65,6 +65,8 @@ pub enum UiEvent {
     /// `RegistHandle` ([`super::sessions`]) — dieses Event dient primär dem
     /// UI-Notify (AppShell wendet es an und rendert den Wizard neu).
     Regist(RegistUiEvent),
+    /// The connection test has news; the state is in `NetTestHandle`.
+    NetTest,
     /// PSN-Remote-Flow: Geräteliste / Verbindungsfortschritt
     /// ([`super::psn`], Port der C++-PSN-Flows im qmlbackend.cpp).
     Psn(PsnUiEvent),

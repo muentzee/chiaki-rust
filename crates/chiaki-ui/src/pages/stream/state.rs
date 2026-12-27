@@ -30,14 +30,14 @@ use gpui::{App, Context, FocusHandle, Window};
 
 use crate::app::AppShell;
 use crate::backend::sessions::{
-    keyboard_mapper_from_settings, ConnectRequest, FeedbackCmd, LinkQuality, StreamTelemetry,
+    ConnectRequest, FeedbackCmd, LinkQuality, StreamTelemetry,
 };
 use crate::backend::{Backend, HostId};
 use crate::components::ToastData;
 use chiaki_core::controller::ControllerState;
 use chiaki_core::discovery::DiscoveryHostState;
 use chiaki_input::gamepad::apply_deadzone;
-use chiaki_input::{combine_states, Key as InKey, KeyboardMapper};
+use chiaki_input::{combine_states, Key as InKey};
 use chiaki_render::gpu_sink::{GpuSink, GpuSinkConfig, GpuSinkHandle, SinkZoom};
 use crate::backend::sessions::GPUI_WINDOW_TITLE;
 use chiaki_render::presenter::VideoPresenter;
@@ -299,6 +299,8 @@ pub struct StreamUiState {
     pub last_render: std::time::Instant,
     /// Läuft gerade ein Throttle-Timer (nur EINER, sonst Timer-Schwärme).
     pub throttle_timer_pending: bool,
+    /// Next scheduled repaint in the slow (GPU video) mode.
+    pub repaint_due: Option<std::time::Instant>,
     pub host_id: HostId,
     pub host_label: String,
     pub fake: bool,
@@ -347,10 +349,8 @@ pub struct StreamUiState {
     pub zoom_factor: f32,
     pub mic_unmuted: bool,
 
-    // Input-Loop.
-    keys: HashSet<InKey>,
-    last_controller: Option<ControllerState>,
-    last_send: Instant,
+    // Input-Loop (eigener Thread, siehe `input_loop`).
+    input: Arc<InputShared>,
     /// Nach Overlay-Schluss den Stream-Fokus wiederherstellen (page).
     pub(crate) refocus_pending: bool,
 
@@ -385,6 +385,95 @@ pub struct StreamUiState {
 
 impl gpui::Global for StreamUiState {}
 
+/// State shared between the UI and the input thread.
+#[derive(Default)]
+struct InputShared {
+    keys: std::sync::Mutex<HashSet<InKey>>,
+    /// A text overlay is open: keystrokes are text, not gamepad input.
+    typing: AtomicBool,
+    stop: AtomicBool,
+}
+
+/// Interval at which the keyboard is looked at (controllers wake the thread).
+const INPUT_INTERVAL: Duration = Duration::from_millis(4);
+/// Motion data changes constantly: alone it is sent at most ~120 times a
+/// second. Buttons, sticks, triggers and touches never wait for this.
+const MOTION_SEND_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Whether anything but the motion sensors differs.
+fn differs_beyond_motion(a: &ControllerState, b: &ControllerState) -> bool {
+    let mut b = *b;
+    (b.gyro_x, b.gyro_y, b.gyro_z) = (a.gyro_x, a.gyro_y, a.gyro_z);
+    (b.accel_x, b.accel_y, b.accel_z) = (a.accel_x, a.accel_y, a.accel_z);
+    (b.orient_x, b.orient_y, b.orient_z, b.orient_w) =
+        (a.orient_x, a.orient_y, a.orient_z, a.orient_w);
+    *a != b
+}
+
+/// Controllers + keyboard mapping → session. Runs on its own thread so input
+/// latency does not depend on how often the window repaints. Sends on change
+/// only (C++: `SendFeedbackState`).
+fn input_loop(backend: Backend, shared: Arc<InputShared>) {
+    let read_deadzone = || {
+        let settings = backend.settings().lock().unwrap_or_else(|e| e.into_inner());
+        settings.stick_deadzone() as f32 / 100.0
+    };
+    let mut deadzone = read_deadzone();
+    let mut deadzone_at = Instant::now();
+    // Per session: a new session starts from a neutral controller.
+    let mut last: Option<(u64, ControllerState)> = None;
+    let mut last_send = Instant::now();
+    let mut seen = 0;
+    while !shared.stop.load(Ordering::Relaxed) {
+        backend.controllers().wait_change(&mut seen, INPUT_INTERVAL);
+        let Some(session) = backend.sessions().active().filter(|s| s.is_running()) else {
+            last = None;
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        if deadzone_at.elapsed() >= Duration::from_millis(500) {
+            deadzone = read_deadzone();
+            deadzone_at = Instant::now();
+        }
+        let mut states = vec![backend.controllers().active_controller_state()];
+        if !shared.typing.load(Ordering::Relaxed) {
+            let keys = shared.keys.lock().unwrap_or_else(|e| e.into_inner());
+            if !keys.is_empty() {
+                states.push(session.keyboard_mapper().apply_keyboard_state(&keys));
+            }
+        }
+        let mut state = combine_states(&states);
+        if deadzone > 0.0 {
+            let rescale = |v: i16| -> i16 {
+                (apply_deadzone(v as f32 / 32767.0, deadzone).clamp(-1.0, 1.0) * 32767.0) as i16
+            };
+            state.left_x = rescale(state.left_x);
+            state.left_y = rescale(state.left_y);
+            state.right_x = rescale(state.right_x);
+            state.right_y = rescale(state.right_y);
+        }
+        let key = (session.id, state);
+        let send = match &last {
+            Some((id, sent)) if *id == key.0 => {
+                differs_beyond_motion(sent, &key.1)
+                    || (*sent != key.1 && last_send.elapsed() >= MOTION_SEND_INTERVAL)
+            }
+            _ => true,
+        };
+        if send {
+            last_send = Instant::now();
+            session.send_controller_state(&key.1);
+            last = Some(key);
+        }
+    }
+}
+
+impl Drop for StreamUiState {
+    fn drop(&mut self) {
+        self.input.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 impl StreamUiState {
     fn new(
         shell: gpui::WeakEntity<AppShell>,
@@ -396,6 +485,15 @@ impl StreamUiState {
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
 
+        let input = Arc::new(InputShared::default());
+        let (thread_backend, thread_shared) = (backend.clone(), Arc::clone(&input));
+        if let Err(err) = std::thread::Builder::new()
+            .name("chiaki-ui-input".into())
+            .spawn(move || input_loop(thread_backend, thread_shared))
+        {
+            tracing::error!("Input thread could not be started: {err}");
+        }
+
         let mut state = Self {
             host_label: host_label(&backend, &host),
             host_id: host,
@@ -406,6 +504,7 @@ impl StreamUiState {
             want_fullscreen: false,
             last_render: std::time::Instant::now(),
             throttle_timer_pending: false,
+            repaint_due: None,
             presenter: None,
             telemetry: None,
             gpu: None,
@@ -434,9 +533,7 @@ impl StreamUiState {
             zoom: ZoomMode::Fit,
             zoom_factor: 0.0,
             mic_unmuted: false,
-            keys: HashSet::new(),
-            last_controller: None,
-            last_send: Instant::now(),
+            input,
             refocus_pending: false,
             auto_bed_sent: false,
             wifi_warned: false,
@@ -615,13 +712,14 @@ impl StreamUiState {
         }
     }
 
-    /// Keyboard-Mapping der Session (aus den Settings aufgelöst).
-    fn mapper(&self) -> KeyboardMapper {
-        if let Some(session) = self.backend.sessions().active() {
-            return session.keyboard_mapper();
+    /// `None` = repaint continuously (connecting animation, or video drawn by
+    /// this window); otherwise the pause until the next repaint.
+    pub(crate) fn repaint_interval(&self) -> Option<Duration> {
+        if self.stage != Stage::Streaming || !self.gpu_active() {
+            return None;
         }
-        let settings = self.backend.settings().lock().unwrap_or_else(|e| e.into_inner());
-        keyboard_mapper_from_settings(&settings)
+        let interactive = self.panel_open || self.pin.visible || self.keyboard.is_some();
+        Some(Duration::from_millis(if interactive { 33 } else { 250 }))
     }
 
     // -- Lebenszyklus ------------------------------------------------------
@@ -657,7 +755,12 @@ impl StreamUiState {
         }
 
         self.update_stats();
-        self.send_controller_state();
+        let typing = self.keyboard.is_some() || self.pin.visible;
+        self.input.typing.store(typing, Ordering::Relaxed);
+    }
+
+    fn keys(&self) -> std::sync::MutexGuard<'_, HashSet<InKey>> {
+        self.input.keys.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn tick_fake(&mut self) {
@@ -1013,7 +1116,7 @@ impl StreamUiState {
             _ => {}
         }
         if let Some(k) = gpui_key_to_chiaki(key) {
-            self.keys.insert(k);
+            self.keys().insert(k);
         }
         false
     }
@@ -1021,7 +1124,7 @@ impl StreamUiState {
     pub(crate) fn on_key_up(&mut self, key: &str, mods: gpui::Modifiers) {
         self.sync_modifiers(mods);
         if let Some(k) = gpui_key_to_chiaki(key) {
-            self.keys.remove(&k);
+            self.keys().remove(&k);
         }
     }
 
@@ -1033,54 +1136,10 @@ impl StreamUiState {
             (mods.platform, InKey::Meta),
         ] {
             if on {
-                self.keys.insert(key);
+                self.keys().insert(key);
             } else {
-                self.keys.remove(&key);
+                self.keys().remove(&key);
             }
-        }
-    }
-
-    /// Kombinierter Controller-State (Gamepads + DualSense + Tastatur-Mapping)
-    /// — nur bei Änderung und mit ~120-Hz-Deckel senden (C++:
-    /// `SendFeedbackState` nur bei State-Änderung). Die Stick-Deadzone
-    /// (settings/stick_deadzone, 0 = aus wie im C++-Client) wird live aus
-    /// den Settings gelesen und auf den kombinierten State angewendet.
-    fn send_controller_state(&mut self) {
-        let Some(session) = self.backend.sessions().active() else { return };
-        if !session.is_running() {
-            return;
-        }
-        // Overlays: getippte Zeichen nicht als Gamepad-Input missbrauchen.
-        let typing = self.keyboard.is_some() || self.pin.visible;
-        let mut states: Vec<ControllerState> = Vec::new();
-        states.push(self.backend.controllers().active_controller_state());
-        if !typing && !self.keys.is_empty() {
-            states.push(self.mapper().apply_keyboard_state(&self.keys));
-        }
-        let mut state = combine_states(&states);
-        let deadzone = {
-            let settings = self
-                .backend
-                .settings()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            settings.stick_deadzone() as f32 / 100.0
-        };
-        if deadzone > 0.0 {
-            let rescale = |v: i16| -> i16 {
-                (apply_deadzone(v as f32 / 32767.0, deadzone).clamp(-1.0, 1.0) * 32767.0) as i16
-            };
-            state.left_x = rescale(state.left_x);
-            state.left_y = rescale(state.left_y);
-            state.right_x = rescale(state.right_x);
-            state.right_y = rescale(state.right_y);
-        }
-        if self.last_controller.as_ref() != Some(&state)
-            && self.last_send.elapsed() >= Duration::from_millis(8)
-        {
-            self.last_send = Instant::now();
-            self.last_controller = Some(state);
-            session.send_controller_state(&state);
         }
     }
 

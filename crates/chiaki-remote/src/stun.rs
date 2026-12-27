@@ -150,7 +150,8 @@ pub fn parse_binding_response(resp: &[u8], binding_req: &[u8]) -> ChiakiResult<(
             return Err(ChiakiError::InvalidData);
         }
         if attr_type != STUN_ATTRIB_MAPPED_ADDRESS && attr_type != STUN_ATTRIB_XOR_MAPPED_ADDRESS {
-            response_pos += 2 + 2 + attr_length;
+            // attribute values are padded to a multiple of 4 bytes (chiaki-ng a7831ec0)
+            response_pos += 2 + 2 + attr_length.next_multiple_of(4);
             continue;
         }
 

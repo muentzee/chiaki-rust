@@ -70,6 +70,9 @@ pub enum FrameFormat {
     Yuv420P = sys::AV_PIX_FMT_YUV420P,
     /// 4:2:0, Y-Plane + interleaved UV-Plane — der DecodedFrame-Vertrag.
     Nv12 = sys::AV_PIX_FMT_NV12,
+    /// HDR (HEVC Main10): same layout as NV12 with 16-bit little-endian
+    /// samples, the 10 significant bits in the high bits. Strides are bytes.
+    P010 = sys::AV_PIX_FMT_P010LE,
 }
 
 /// Speicherort der Frame-Daten (GPU-Pfad: [`FrameMemory::CudaDevice`]/
@@ -144,6 +147,8 @@ pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub format: FrameFormat,
+    /// Stream signals full-range (JPEG) levels instead of limited range.
+    pub full_range: bool,
     /// `[0]` = Y, `[1]` = interleaved UV (NV12). Echte Pointer, siehe
     /// aligned-height-Hinweis oben. Bei [`FrameMemory::CudaDevice`] sind es
     /// CUDA-Device-Pointer; bei [`FrameMemory::D3d11Texture`] tragen sie die
@@ -329,6 +334,12 @@ pub struct Decoder {
     /// sws-Kontext für den Software-Fallback (YUV420P → NV12).
     sws: Option<NonNull<sys::SwsContext>>,
     sws_size: (u32, u32),
+    /// Source pixel format the sws context was built for.
+    sws_src_fmt: c_int,
+    /// HDR codec negotiated: hardware frames may be P010 instead of NV12.
+    hdr: bool,
+    /// Colour description of the first frame has been logged.
+    color_logged: bool,
     /// Zielbuffer der NV12-Konvertierung (Lifetime-Vertrag wie Frame-Pool).
     nv12_buf: Vec<u8>,
     timing: SyntheticTiming,
@@ -371,16 +382,6 @@ impl Decoder {
             (api.av_get_pix_fmt)(name.as_ptr() as *const std::os::raw::c_char)
         };
 
-        if codec.is_hdr() {
-            // Der DecodedFrame-Vertrag ist NV12 (8 bit). HDR (H265 + P010LE/
-            // YUV420P10LE) bräuchte einen 10-bit-Pfad — bewusst abgelehnt statt
-            // farbfalsch zu liefern (offener Punkt, siehe Crate-Doku).
-            tracing::error!(
-                "Decoder: codec {} requires HDR (P010) support which is not implemented",
-                codec
-            );
-            return Err(ChiakiError::Unknown);
-        }
 
         // C: chiaki_codec_av_codec_id — H265/HDR → AV_CODEC_ID_H265, sonst H264.
         let av_codec_id = if codec.is_h265() {
@@ -516,6 +517,9 @@ impl Decoder {
                 packet,
                 sws: None,
                 sws_size: (0, 0),
+                sws_src_fmt: sys::AV_PIX_FMT_NONE,
+                hdr: codec.is_hdr(),
+                color_logged: false,
                 nv12_buf: Vec::new(),
                 timing: SyntheticTiming::new(max_fps),
                 frames_lost_total: 0,
@@ -732,12 +736,16 @@ impl Decoder {
             if self.hw_backend.is_some() && src.format == self.hw_pix_fmt && !raw_hw {
                 let tf = self.transfer_frame.as_ptr();
                 (api.av_frame_unref)(tf);
-                (*tf).format = sys::AV_PIX_FMT_NV12;
-                (*tf).width = src.width;
-                (*tf).height = src.height;
-                if (api.av_frame_get_buffer)(tf, 0) < 0 {
-                    tracing::error!("Failed to allocate transfer buffer for hw frame");
-                    return Err(ChiakiError::Unknown);
+                // HDR: leave the target empty so FFmpeg allocates it in the
+                // surface's own format (P010, or NV12 if the console sends 8 bit).
+                if !self.hdr {
+                    (*tf).format = sys::AV_PIX_FMT_NV12;
+                    (*tf).width = src.width;
+                    (*tf).height = src.height;
+                    if (api.av_frame_get_buffer)(tf, 0) < 0 {
+                        tracing::error!("Failed to allocate transfer buffer for hw frame");
+                        return Err(ChiakiError::Unknown);
+                    }
                 }
                 let tr = (api.av_hwframe_transfer_data)(tf, self.frames[slot].as_ptr(), 0);
                 if tr < 0 {
@@ -747,6 +755,11 @@ impl Decoder {
                     );
                     return Err(ChiakiError::Unknown);
                 }
+                // The transfer copies pixels only, not the colour description.
+                (*tf).color_range = src.color_range;
+                (*tf).color_primaries = src.color_primaries;
+                (*tf).color_trc = src.color_trc;
+                (*tf).colorspace = src.colorspace;
             }
 
             // Roh-Pointer (kein &self-Borrow), damit build_decoded_frame &mut self
@@ -921,6 +934,28 @@ impl Decoder {
             (planes, aligned_height, FrameMemory::Cpu)
         };
 
+        // GPU frames: `P010` here only means "HDR session"; the renderer reads
+        // the real format from the texture itself.
+        let format = match frame.format {
+            sys::AV_PIX_FMT_P010LE | sys::AV_PIX_FMT_YUV420P10LE => FrameFormat::P010,
+            f if self.hdr && f == self.d3d11_pix_fmt => FrameFormat::P010,
+            _ => FrameFormat::Nv12,
+        };
+        let full_range = frame.color_range == sys::AVCOL_RANGE_JPEG;
+        if !self.color_logged {
+            self.color_logged = true;
+            tracing::info!(
+                "First decoded frame: {}x{} {} range={} primaries={} transfer={} matrix={}",
+                width,
+                height,
+                ffmpeg::pix_fmt_name(self.lib.api(), frame.format),
+                frame.color_range,
+                frame.color_primaries,
+                frame.color_trc,
+                frame.colorspace
+            );
+        }
+
         // C: chiaki_ffmpeg_frame_get_timing (Fallback-Kette pkt_timebase →
         // ctx time_base → 1/1e6; best_effort_timestamp → pts → 0). Liegt keine
         // Frame-Dauer vor, greift die synthetische Dauer (C: pull_frame-Override).
@@ -949,7 +984,8 @@ impl Decoder {
         Ok(DecodedFrame {
             width,
             height,
-            format: FrameFormat::Nv12,
+            format,
+            full_range,
             planes,
             aligned_height,
             pts: pts_secs,
@@ -970,7 +1006,7 @@ impl Decoder {
     ) -> ChiakiResult<([Plane; 2], u32)> {
         let api = self.lib.api();
         match frame.format {
-            sys::AV_PIX_FMT_NV12 => {
+            sys::AV_PIX_FMT_NV12 | sys::AV_PIX_FMT_P010LE => {
                 let stride0 = frame.linesize[0].max(0) as usize;
                 let stride1 = if frame.linesize[1] != 0 {
                     frame.linesize[1].max(0) as usize
@@ -1005,24 +1041,30 @@ impl Decoder {
                     aligned,
                 ))
             }
-            sys::AV_PIX_FMT_YUV420P => {
-                // Software-Pfad: nach NV12 konvertieren (Renderer-Vertrag).
+            sys::AV_PIX_FMT_YUV420P | sys::AV_PIX_FMT_YUV420P10LE => {
+                // Software-Pfad: nach NV12 bzw. P010 konvertieren (Renderer-Vertrag).
                 let (w, h) = (width, height);
-                if self.sws_size != (w, h) {
+                let (dst_fmt, bytes) = if frame.format == sys::AV_PIX_FMT_YUV420P10LE {
+                    (sys::AV_PIX_FMT_P010LE, 2)
+                } else {
+                    (sys::AV_PIX_FMT_NV12, 1)
+                };
+                let stride = w as usize * bytes;
+                if self.sws_size != (w, h) || self.sws_src_fmt != frame.format {
                     let ctx = (api.sws_get_context)(
                         w as c_int,
                         h as c_int,
-                        sys::AV_PIX_FMT_YUV420P,
+                        frame.format,
                         w as c_int,
                         h as c_int,
-                        sys::AV_PIX_FMT_NV12,
+                        dst_fmt,
                         sys::SWS_BILINEAR,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         std::ptr::null(),
                     );
                     if ctx.is_null() {
-                        tracing::error!("sws_getContext failed ({}x{} YUV420P→NV12)", w, h);
+                        tracing::error!("sws_getContext failed ({}x{} planar→semi-planar)", w, h);
                         return Err(ChiakiError::Unknown);
                     }
                     if let Some(old) = self.sws.take() {
@@ -1030,13 +1072,12 @@ impl Decoder {
                     }
                     self.sws = Some(NonNull::new_unchecked(ctx));
                     self.sws_size = (w, h);
+                    self.sws_src_fmt = frame.format;
                 }
-                self.nv12_buf.resize(
-                    (w as usize) * (h as usize) + (w as usize) * (h as usize).div_ceil(2),
-                    0,
-                );
+                self.nv12_buf
+                    .resize(stride * (h as usize) + stride * (h as usize).div_ceil(2), 0);
                 let buf_ptr = self.nv12_buf.as_mut_ptr();
-                let uv_ptr = buf_ptr.add((w as usize) * (h as usize));
+                let uv_ptr = buf_ptr.add(stride * (h as usize));
                 let src: [*const u8; 4] = [
                     frame.data[0],
                     frame.data[1],
@@ -1047,7 +1088,7 @@ impl Decoder {
                     [frame.linesize[0], frame.linesize[1], frame.linesize[2], 0];
                 let dst: [*mut u8; 4] =
                     [buf_ptr, uv_ptr, std::ptr::null_mut(), std::ptr::null_mut()];
-                let dst_stride: [c_int; 4] = [w as c_int, w as c_int, 0, 0];
+                let dst_stride: [c_int; 4] = [stride as c_int, stride as c_int, 0, 0];
                 let r = (api.sws_scale)(
                     self.sws.expect("sws context just created").as_ptr(),
                     src.as_ptr(),
@@ -1065,11 +1106,11 @@ impl Decoder {
                     [
                         Plane {
                             data: NonNull::new_unchecked(buf_ptr),
-                            stride: w as usize,
+                            stride,
                         },
                         Plane {
                             data: NonNull::new_unchecked(uv_ptr),
-                            stride: w as usize,
+                            stride,
                         },
                     ],
                     h,
@@ -1077,7 +1118,7 @@ impl Decoder {
             }
             other => {
                 tracing::error!(
-                    "Unsupported pixel format {} (HDR/10-bit needs P010 support)",
+                    "Unsupported pixel format {}",
                     ffmpeg::pix_fmt_name(api, other)
                 );
                 Err(ChiakiError::Unknown)
@@ -1266,12 +1307,22 @@ mod tests {
     }
 
     #[test]
-    fn hdr_is_rejected_by_nv12_contract() {
+    fn hdr_decoder_opens() {
         setup();
-        assert!(matches!(
-            Decoder::new(Codec::H265Hdr, HwBackend::None, 60),
-            Err(chiaki_core::ChiakiError::Unknown)
-        ));
+        Decoder::new(Codec::H265Hdr, HwBackend::None, 60).expect("hdr sw decoder");
+    }
+
+    #[test]
+    fn pix_fmt_constants_match_dll() {
+        setup();
+        let api = ffmpeg::init().expect("ffmpeg").api();
+        for (name, value) in [
+            (c"nv12", sys::AV_PIX_FMT_NV12),
+            (c"yuv420p10le", sys::AV_PIX_FMT_YUV420P10LE),
+            (c"p010le", sys::AV_PIX_FMT_P010LE),
+        ] {
+            assert_eq!(unsafe { (api.av_get_pix_fmt)(name.as_ptr()) }, value, "{name:?}");
+        }
     }
 
     #[test]

@@ -34,8 +34,9 @@ pub const SDL_MIX_MAXVOLUME: i64 = 128;
 pub const CHIAKI_LOG_ALL: u32 = 0x1F;
 /// `CHIAKI_LOG_VERBOSE` (1 << 3)
 pub const CHIAKI_LOG_VERBOSE: u32 = 1 << 3;
-/// `GetAudioBufferSizeDefault()`
-pub const AUDIO_BUFFER_SIZE_DEFAULT: u64 = 9600;
+/// `GetAudioBufferSizeDefault()` is 9600 (50 ms) in C++. Playback starts with
+/// twice this much queued, so 30 ms here saves 40 ms of sound delay.
+pub const AUDIO_BUFFER_SIZE_DEFAULT: u64 = 5760;
 
 // ---------------------------------------------------------------------------
 // Chiaki-Enums, die die Settings speichern (Werte wie in lib/include/chiaki,

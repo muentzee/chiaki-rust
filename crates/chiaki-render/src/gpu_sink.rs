@@ -77,14 +77,59 @@ enum FrameInput {
     D3d11 {
         texture: *mut std::os::raw::c_void,
         array_index: u32,
+        /// Visible picture size (the surface itself is padded).
+        size: (u32, u32),
+        full_range: bool,
     },
     /// Interop-Schreibvorgang abgeschlossen — RGBA-Textur zeichnen.
     RgbaReady,
 }
 
+/// Delays of the most recent frames, in µs.
+#[derive(Default)]
+struct DelayWindow {
+    samples: std::collections::VecDeque<u32>,
+}
+
+impl DelayWindow {
+    const LEN: usize = 600;
+
+    fn push(&mut self, us: u64) {
+        if self.samples.len() == Self::LEN {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(us.min(u32::MAX as u64) as u32);
+    }
+
+    fn summary(&self) -> DelaySummary {
+        if self.samples.is_empty() {
+            return DelaySummary::default();
+        }
+        let mut sorted: Vec<u32> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        DelaySummary {
+            avg_us: (sorted.iter().map(|&v| u64::from(v)).sum::<u64>() / sorted.len() as u64) as u32,
+            p95_us: sorted[(sorted.len() * 95).div_ceil(100) - 1],
+            max_us: sorted[sorted.len() - 1],
+        }
+    }
+}
+
+/// Delay over the last [`DelayWindow::LEN`] frames (all 0 = not measured).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DelaySummary {
+    pub avg_us: u32,
+    pub p95_us: u32,
+    pub max_us: u32,
+}
+
 /// Thread-sichere Zähler des Sinks (für Spike/HUD).
 #[derive(Default)]
 pub struct SinkStats {
+    /// Frame received (see [`GpuSinkHandle::set_received`]) → `Present` returned.
+    present_delay: Mutex<DelayWindow>,
+    /// Frame received → on the screen, as reported by DXGI.
+    screen_delay: Mutex<DelayWindow>,
     pub frames_presented: AtomicU64,
     pub frames_dropped: AtomicU64,
     pub cpu_uploads: AtomicU64,
@@ -123,6 +168,10 @@ pub struct SinkStatsValues {
     pub present_dt_min_us: u32,
     pub present_dt_max_us: u32,
     pub present_jitter_ema_us: u32,
+    /// Frame received → handed to the display system.
+    pub present_delay: DelaySummary,
+    /// Frame received → shown on the screen.
+    pub screen_delay: DelaySummary,
 }
 
 /// Anzeige-Konfiguration des Sinks (beim Session-Start eingefroren).
@@ -160,6 +209,8 @@ struct SinkShared {
     /// Serialisiert CUDA-Interop-Mapping (Media-Thread) gegen das Zeichnen
     /// (Render-Thread) auf der BGRA-Textur.
     interop_lock: Mutex<()>,
+    /// See [`GpuSinkHandle::set_received`]; taken together with the frame.
+    received: Mutex<Option<Instant>>,
     /// settings/vsync: Present mit SyncInterval 1 (Display-Takt) statt 0.
     vsync: AtomicBool,
     /// settings/frame_pacing: Frames am 1/FPS-Takt präsentieren (siehe
@@ -197,6 +248,11 @@ pub struct GpuSinkHandle {
 }
 
 impl GpuSinkHandle {
+    /// When the frame submitted next was completely received (latency stats).
+    pub fn set_received(&self, at: Instant) {
+        *self.shared.received.lock().unwrap() = Some(at);
+    }
+
     /// Neuesten CPU-NV12-Frame ablegen (überschreibt einen älteren).
     pub fn submit_cpu(&self, frame: NV12Frame) {
         if self.shared.stopping.load(Ordering::Relaxed) {
@@ -214,16 +270,24 @@ impl GpuSinkHandle {
     /// FFmpeg-D3D11VA-Frame ankündigen (Kopie passiert im Render-Thread).
     ///
     /// # Safety
-    /// `texture` muss eine NV12-ARRAY-Textur des Sink-Devices sein (Decoder
+    /// `size` = visible picture; `full_range` matters for P010 (HDR) only.
+    /// `texture` muss eine NV12-/P010-ARRAY-Textur des Sink-Devices sein (Decoder
     /// teilt den Device — Modul-Doku) und bis zur nächsten Decoder-Nutzung
     /// gültig bleiben (DecodedFrame-Vertrag).
-    pub unsafe fn submit_d3d11(&self, texture: *mut std::os::raw::c_void, array_index: u32) {
+    pub unsafe fn submit_d3d11(
+        &self,
+        texture: *mut std::os::raw::c_void,
+        array_index: u32,
+        size: (u32, u32),
+        full_range: bool,
+    ) {
         if self.shared.stopping.load(Ordering::Relaxed) {
             return;
         }
         {
             let mut slot = self.shared.slot.lock().unwrap();
-            if slot.replace(FrameInput::D3d11 { texture, array_index }).is_some() {
+            let input = FrameInput::D3d11 { texture, array_index, size, full_range };
+            if slot.replace(input).is_some() {
                 self.shared.stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -325,6 +389,8 @@ impl GpuSinkHandle {
             present_dt_min_us: s.present_dt_min_us.load(Ordering::Relaxed),
             present_dt_max_us: s.present_dt_max_us.load(Ordering::Relaxed),
             present_jitter_ema_us: s.present_jitter_ema_us.load(Ordering::Relaxed),
+            present_delay: s.present_delay.lock().unwrap().summary(),
+            screen_delay: s.screen_delay.lock().unwrap().summary(),
         }
     }
 
@@ -379,6 +445,7 @@ impl GpuSink {
             zoom_factor: Mutex::new(0.0),
             slot: Mutex::new(None),
             interop_lock: Mutex::new(()),
+            received: Mutex::new(None),
             vsync: AtomicBool::new(config.vsync),
             paced: AtomicBool::new(config.paced),
             frame_period_us: AtomicU32::new(config.frame_period_us.max(1_000)),
@@ -441,6 +508,8 @@ impl GpuSink {
             present_dt_min_us: s.present_dt_min_us.load(Ordering::Relaxed),
             present_dt_max_us: s.present_dt_max_us.load(Ordering::Relaxed),
             present_jitter_ema_us: s.present_jitter_ema_us.load(Ordering::Relaxed),
+            present_delay: s.present_delay.lock().unwrap().summary(),
+            screen_delay: s.screen_delay.lock().unwrap().summary(),
         }
     }
 
@@ -477,6 +546,43 @@ struct RenderState {
     rgba: RgbaTexture,
     /// Welche Shader-Input-Textur zuletzt aktualisiert wurde.
     active_source: ActiveSource,
+    /// Levels of the current P010 frame.
+    full_range: bool,
+    hdr_probe: sys::HdrProbe,
+    /// HDR10 output was refused by the driver — stay on tone mapping.
+    hdr_refused: bool,
+}
+
+impl RenderState {
+    fn draw_source(&self) -> DrawSource<'_> {
+        match self.active_source {
+            ActiveSource::Nv12 if self.nv12.ten_bit => DrawSource::P010 {
+                y: &self.nv12.srv_y,
+                uv: &self.nv12.srv_uv,
+                full_range: self.full_range,
+            },
+            ActiveSource::Nv12 => DrawSource::Nv12(&self.nv12.srv_y, &self.nv12.srv_uv),
+            ActiveSource::Rgba => DrawSource::Rgba(&self.rgba.srv),
+        }
+    }
+
+    /// Matches the swapchain to content and monitor: HDR10 only for HDR frames
+    /// on a monitor in HDR mode. Returns true if it switched (redraw needed).
+    fn sync_output(&mut self, hwnd: HWND) -> bool {
+        let hdr_frame = self.active_source == ActiveSource::Nv12 && self.nv12.ten_bit;
+        let want = hdr_frame && !self.hdr_refused && self.hdr_probe.is_hdr(hwnd);
+        if want == self.d3d.hdr {
+            return false;
+        }
+        match sys::set_hdr_output(&mut self.d3d, want) {
+            Ok(()) => tracing::info!("GPU sink: output is now {}", if want { "HDR10" } else { "SDR" }),
+            Err(err) => {
+                tracing::error!("GPU sink: switching to hdr={want} failed: {err}");
+                self.hdr_refused = true;
+            }
+        }
+        true
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -553,7 +659,10 @@ fn render_thread(
 
     let mut msg = MSG::default();
     let mut follow_visible = false;
+    let mut overlay_window: Option<HWND> = None;
     // Present-Kadenz-Buchhaltung (Render-Thread-lokal).
+    // Presents not yet reported as shown: (present id, receive time in QPC µs).
+    let mut pending: std::collections::VecDeque<(u32, i64)> = Default::default();
     let mut last_present: Option<Instant> = None;
     let mut present_dt_ema_us: u64 = 0;
     let mut present_jitter_ema_us: u64 = 0;
@@ -588,7 +697,7 @@ fn render_thread(
         let mut follow_resized = false;
         {
             let d3d = &mut state.d3d;
-            match follow_tick(hwnd, &shared, d3d, &mut follow_visible) {
+            match follow_tick(hwnd, &shared, d3d, &mut follow_visible, &mut overlay_window) {
                 Ok(resized) => {
                     follow_resized = resized;
                     if resized {
@@ -611,13 +720,15 @@ fn render_thread(
         // --- Frame verarbeiten (falls einer da ist).
         let mut dirty = false;
         let input = shared.slot.lock().unwrap().take();
+        let received = input.as_ref().and_then(|_| shared.received.lock().unwrap().take());
         match input {
             Some(FrameInput::Cpu(frame)) => {
                 let result = handle_cpu_frame(&shared, state, frame);
                 dirty |= result;
             }
-            Some(FrameInput::D3d11 { texture, array_index }) => {
-                dirty |= handle_d3d11_frame(&shared, state, texture, array_index);
+            Some(FrameInput::D3d11 { texture, array_index, size, full_range }) => {
+                state.full_range = full_range;
+                dirty |= handle_d3d11_frame(&shared, state, texture, array_index, size);
             }
             Some(FrameInput::RgbaReady) => {
                 state.active_source = ActiveSource::Rgba;
@@ -627,15 +738,13 @@ fn render_thread(
             None => {}
         }
 
-        if follow_resized {
+        let output_switched = state.sync_output(hwnd);
+        if follow_resized || output_switched {
             // Nach Resize: Backbuffer ist leer → einmal sofort zeichnen, damit
             // kein schwarzes Flackern zwischen Resize und nächstem Frame bleibt.
             let zoom = *shared.zoom.lock().unwrap();
             let zoom_factor = *shared.zoom_factor.lock().unwrap();
-            let source = match state.active_source {
-                ActiveSource::Nv12 => DrawSource::Nv12(&state.nv12.srv_y, &state.nv12.srv_uv),
-                ActiveSource::Rgba => DrawSource::Rgba(&state.rgba.srv),
-            };
+            let source = state.draw_source();
             let desc = active_texture_size(state).unwrap_or((1280, 720));
             let _ = sys::draw_and_present(
                 &state.d3d,
@@ -679,10 +788,7 @@ fn render_thread(
             let started = Instant::now();
             let zoom = *shared.zoom.lock().unwrap();
             let zoom_factor = *shared.zoom_factor.lock().unwrap();
-            let source = match state.active_source {
-                ActiveSource::Nv12 => DrawSource::Nv12(&state.nv12.srv_y, &state.nv12.srv_uv),
-                ActiveSource::Rgba => DrawSource::Rgba(&state.rgba.srv),
-            };
+            let source = state.draw_source();
             // Video-Auflösung für den Letterbox-Viewport aus der Input-Textur
             // der AKTUELLEN Quelle (RGBA-Pfad: die BGRA-Interop-Textur — nicht
             // die NV12-Textur, die im Interop-Modus nie Frames sieht).
@@ -699,6 +805,30 @@ fn render_thread(
             match sys::draw_and_present(&state.d3d, &state.shaders, source, desc, zoom.into(), zoom_factor, sync_interval)
             {
                 Ok(()) => {
+                    if let Some(received) = received {
+                        let delay = received.elapsed();
+                        shared.stats.present_delay.lock().unwrap().push(delay.as_micros() as u64);
+                        if let Some(id) = sys::last_present_id(&state.d3d) {
+                            pending.push_back((id, sys::qpc_us() - delay.as_micros() as i64));
+                        }
+                    }
+                    // Reported some time after the Present, so usually for an earlier frame.
+                    if let Some((id, shown_us)) = sys::last_shown(&state.d3d) {
+                        while pending.front().is_some_and(|p| p.0 <= id) {
+                            let (shown, received_us) = pending.pop_front().expect("checked");
+                            if shown == id && shown_us > received_us {
+                                shared
+                                    .stats
+                                    .screen_delay
+                                    .lock()
+                                    .unwrap()
+                                    .push((shown_us - received_us) as u64);
+                            }
+                        }
+                    }
+                    if pending.len() > 32 {
+                        pending.clear(); // no statistics from this display
+                    }
                     shared.stats.frames_presented.fetch_add(1, Ordering::Relaxed);
                     let us = started.elapsed().as_micros() as u64;
                     shared.stats.last_draw_us.store(us, Ordering::Relaxed);
@@ -767,9 +897,11 @@ fn handle_cpu_frame(shared: &Arc<SinkShared>, state: &mut RenderState, frame: NV
     let (y, uv) = (frame.y_plane(), frame.uv_plane());
     let (ys, uvs) = (frame.y_stride, frame.uv_stride);
     let started = Instant::now();
-    let rebuild = texture_size_of(&state.nv12.texture) != Some((w, h));
+    state.full_range = frame.full_range;
+    let rebuild = texture_size_of(&state.nv12.texture) != Some((w, h))
+        || state.nv12.ten_bit != frame.ten_bit;
     if rebuild {
-        match recreate_nv12(state, w, h) {
+        match recreate_nv12(state, w, h, frame.ten_bit) {
             Ok(()) => {}
             Err(err) => {
                 tracing::error!("GPU-Sink: NV12-Textur-Rebuild fehlgeschlagen: {err}");
@@ -802,6 +934,7 @@ fn handle_d3d11_frame(
     state: &mut RenderState,
     texture: *mut std::os::raw::c_void,
     array_index: u32,
+    size: (u32, u32),
 ) -> bool {
     use windows::core::Interface;
     // Textur-Größe an die Quelltextur angleichen (Fall: Session-Wechsel).
@@ -809,14 +942,19 @@ fn handle_d3d11_frame(
         unsafe { Interface::from_raw(texture.cast()) };
     let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
     unsafe { src.GetDesc(&mut desc) };
-    if texture_size_of(&state.nv12.texture) != Some((desc.Width, desc.Height)) {
-        if let Err(err) = recreate_nv12(state, desc.Width, desc.Height) {
+    let ten_bit = sys::is_ten_bit(&desc);
+    let (w, h) = (size.0.min(desc.Width), size.1.min(desc.Height));
+    let even = (w.next_multiple_of(2), h.next_multiple_of(2));
+    if texture_size_of(&state.nv12.texture) != Some(even) || state.nv12.ten_bit != ten_bit {
+        if let Err(err) = recreate_nv12(state, w, h, ten_bit) {
             tracing::error!("GPU-Sink: NV12-Textur-Rebuild fehlgeschlagen: {err}");
             std::mem::forget(src); // Leihe — kein Release.
             return false;
         }
     }
-    unsafe { sys::copy_d3d11_nv12(&state.d3d.context, &src, array_index, &state.nv12.texture) };
+    unsafe {
+        sys::copy_d3d11_nv12(&state.d3d.context, &src, array_index, &state.nv12.texture, w, h)
+    };
     // Wir LEIHEN die Textur nur (Besitz bleibt beim Decoder) → Wrapper ohne
     // Release fallen lassen.
     std::mem::forget(src);
@@ -841,8 +979,8 @@ fn active_texture_size(state: &RenderState) -> Option<(u32, u32)> {
     }
 }
 
-fn recreate_nv12(state: &mut RenderState, w: u32, h: u32) -> SysResult<()> {
-    let nv12 = sys::create_nv12_texture(&state.d3d.device, w, h)?;
+fn recreate_nv12(state: &mut RenderState, w: u32, h: u32, ten_bit: bool) -> SysResult<()> {
+    let nv12 = sys::create_nv12_texture(&state.d3d.device, w, h, ten_bit)?;
     state.nv12 = nv12;
     Ok(())
 }
@@ -854,8 +992,15 @@ fn follow_tick(
     shared: &SinkShared,
     d3d: &mut D3d11,
     follow_visible: &mut bool,
+    overlay_cache: &mut Option<HWND>,
 ) -> SysResult<bool> {
-    let Some(overlay) = sys::find_window_by_title(&shared.overlay_title) else {
+    let overlay = *overlay_cache;
+    // The title lookup walks all windows; the handle stays the same.
+    let overlay = overlay
+        .filter(|w| sys::valid(*w))
+        .or_else(|| sys::find_window_by_title(&shared.overlay_title));
+    *overlay_cache = overlay;
+    let Some(overlay) = overlay else {
         if *follow_visible {
             unsafe { sys::hide_window(hwnd) };
             *follow_visible = false;
@@ -868,9 +1013,15 @@ fn follow_tick(
     if w == 0 || h == 0 {
         return Ok(false);
     }
-    unsafe { sys::show_window_no_activate(hwnd) };
-    *follow_visible = true;
-    unsafe { sys::set_pos_below(hwnd, overlay, x, y, w, h) };
+    if !*follow_visible {
+        unsafe { sys::show_window_no_activate(hwnd) };
+        *follow_visible = true;
+    }
+    // Only touch the window when something moved: every SetWindowPos makes the
+    // desktop compositor re-evaluate the window stack.
+    if sys::client_rect_screen(hwnd) != Some((x, y, w, h)) || !sys::is_directly_below(hwnd, overlay) {
+        unsafe { sys::set_pos_below(hwnd, overlay, x, y, w, h) };
+    }
 
     let mut resized = false;
     if (w, h) != (d3d.width, d3d.height) {
@@ -885,7 +1036,7 @@ fn build_state(hwnd: HWND, video_w: u32, video_h: u32) -> SysResult<RenderState>
         .map_err(|e| SysError::Message(format!("create_device_and_swapchain: {e}")))?;
     let shaders = sys::create_shaders(&d3d.device)
         .map_err(|e| SysError::Message(format!("create_shaders: {e}")))?;
-    let nv12 = sys::create_nv12_texture(&d3d.device, video_w, video_h)
+    let nv12 = sys::create_nv12_texture(&d3d.device, video_w, video_h, false)
         .map_err(|e| SysError::Message(format!("create_nv12_texture: {e}")))?;
     let rgba = sys::create_rgba_texture(&d3d.device, video_w, video_h)
         .map_err(|e| SysError::Message(format!("create_rgba_texture: {e}")))?;
@@ -895,5 +1046,8 @@ fn build_state(hwnd: HWND, video_w: u32, video_h: u32) -> SysResult<RenderState>
         nv12,
         rgba,
         active_source: ActiveSource::Nv12,
+        full_range: false,
+        hdr_probe: sys::HdrProbe::default(),
+        hdr_refused: false,
     })
 }

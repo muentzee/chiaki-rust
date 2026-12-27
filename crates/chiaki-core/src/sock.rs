@@ -150,6 +150,24 @@ pub fn set_recv_buffer_size(sock: &UdpSocket, size: usize) -> ChiakiResult<()> {
         .map_err(|e| io_err("SO_RCVBUF", e))
 }
 
+/// Raises SO_RCVBUF to `wanted`, halving the request down to `min` if the
+/// system refuses. Never shrinks a buffer that is already larger. Returns the
+/// size in effect.
+pub fn raise_recv_buffer_size(sock: &UdpSocket, wanted: usize, min: usize) -> ChiakiResult<usize> {
+    let current = recv_buffer_size(sock).unwrap_or(0);
+    let mut size = wanted.max(min);
+    while size > current {
+        match set_recv_buffer_size(sock, size) {
+            Ok(()) => break,
+            Err(e) if size <= min => return Err(e),
+            Err(_) => size = (size / 2).max(min),
+        }
+    }
+    let effective = recv_buffer_size(sock)?;
+    tracing::info!("UDP receive buffer: {effective} bytes (requested {wanted})");
+    Ok(effective)
+}
+
 /// SO_RCVBUF auslesen (zur Kontrolle, z. B. Log in takion).
 pub fn recv_buffer_size(sock: &UdpSocket) -> ChiakiResult<usize> {
     SockRef::from(sock)
@@ -298,6 +316,61 @@ mod tests {
 
     fn any_v4() -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+    }
+
+    /// Sends `packets` datagrams while nobody reads, then counts the survivors.
+    fn survivors_of_burst(sock: &UdpSocket, packets: usize) -> usize {
+        let tx = UdpSocket::bind(any_v4()).unwrap();
+        tx.connect(sock.local_addr().unwrap()).unwrap();
+        for _ in 0..packets {
+            tx.send(&[0u8; 1400]).unwrap();
+        }
+        sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut buf = [0u8; 1500];
+        std::iter::from_fn(|| sock.recv(&mut buf).ok()).count()
+    }
+
+    /// Three 1080p60 frames at 50 Mbit/s arriving at once (Wi-Fi stall) must
+    /// fit into the raised buffer; the old 100 KiB buffer loses most of them.
+    #[test]
+    #[cfg(windows)]
+    fn raised_buffer_survives_three_frame_burst() {
+        const PACKETS: usize = 3 * 75;
+        let old = create_udp_socket(any_v4(), &UdpSocketOptions::default()).unwrap();
+        set_recv_buffer_size(&old, 0x19000).unwrap();
+        let new = create_udp_socket(any_v4(), &UdpSocketOptions::default()).unwrap();
+        assert!(raise_recv_buffer_size(&new, 0x100000, 0x19000).unwrap() >= 0x100000);
+
+        let (kept_old, kept_new) = (
+            survivors_of_burst(&old, PACKETS),
+            survivors_of_burst(&new, PACKETS),
+        );
+        println!("burst of {PACKETS}: 100 KiB kept {kept_old}, 1 MiB kept {kept_new}");
+        assert!(kept_old < PACKETS);
+        assert_eq!(kept_new, PACKETS);
+    }
+
+    /// Ten 1080p60 frames at 100 Mbit/s (a 160 ms stall) need 4 MiB.
+    #[test]
+    #[cfg(windows)]
+    fn four_mib_survives_ten_frame_burst_at_100_mbit() {
+        const PACKETS: usize = 10 * 150;
+        let kept = [0x100000, 0x400000].map(|size| {
+            let sock = create_udp_socket(any_v4(), &UdpSocketOptions::default()).unwrap();
+            raise_recv_buffer_size(&sock, size, 0x19000).unwrap();
+            survivors_of_burst(&sock, PACKETS)
+        });
+        println!("burst of {PACKETS}: 1 MiB kept {}, 4 MiB kept {}", kept[0], kept[1]);
+        assert!(kept[0] < PACKETS);
+        assert_eq!(kept[1], PACKETS);
+    }
+
+    #[test]
+    fn raise_recv_buffer_size_never_shrinks() {
+        let sock = create_udp_socket(any_v4(), &UdpSocketOptions::default()).unwrap();
+        set_recv_buffer_size(&sock, 0x200000).unwrap();
+        let before = recv_buffer_size(&sock).unwrap();
+        assert_eq!(raise_recv_buffer_size(&sock, 0x100000, 0x19000).unwrap(), before);
     }
 
     #[test]

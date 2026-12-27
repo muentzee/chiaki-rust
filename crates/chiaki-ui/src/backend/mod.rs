@@ -8,6 +8,7 @@
 pub mod controllers;
 pub mod discovery;
 pub mod events;
+pub mod nettest;
 pub mod psn;
 pub mod sessions;
 pub mod vcam;
@@ -154,7 +155,7 @@ impl Backend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]

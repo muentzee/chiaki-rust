@@ -542,6 +542,9 @@ pub(crate) struct SessionShared {
     pub mtu_in: AtomicU32,
     pub mtu_out: AtomicU32,
     pub rtt_us: AtomicU64,
+    /// Connection test: what to measure, and what came out.
+    pub link_probe: Mutex<crate::senkusha::LinkProbe>,
+    pub link_probe_result: Mutex<Option<crate::senkusha::LinkProbeResult>>,
     pub dontfrag: AtomicBool,
 
     // C: host_addrinfo(s) / hostname
@@ -584,6 +587,8 @@ impl SessionShared {
             mtu_in: AtomicU32::new(0),
             mtu_out: AtomicU32::new(0),
             rtt_us: AtomicU64::new(0),
+            link_probe: Mutex::default(),
+            link_probe_result: Mutex::default(),
             dontfrag: AtomicBool::new(true),
             host_addrs: Mutex::new(Vec::new()),
             host_addr: Mutex::new(None),
@@ -952,6 +957,22 @@ impl Session {
             0 => None,
             v => Some(v),
         }
+    }
+
+    /// Sets what the calibration measures. Call before [`Session::start`].
+    pub fn set_link_probe(&self, probe: crate::senkusha::LinkProbe) {
+        *self.shared.link_probe.lock().unwrap_or_else(PoisonError::into_inner) = probe;
+    }
+
+    /// Calibration results; `None` until the calibration has ended.
+    pub fn link_probe_result(&self) -> Option<crate::senkusha::LinkProbeResult> {
+        self.shared.link_probe_result.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Video packets `(received, lost)` of this session, before error
+    /// correction.
+    pub fn video_packet_totals(&self) -> (u64, u64) {
+        self.stream_connection.video_packet_totals()
     }
 
     fn with_ctrl<T>(
@@ -1409,6 +1430,8 @@ fn session_thread_func(
         tracing::info!("Starting Senkusha");
 
         let mut senkusha = crate::senkusha::Senkusha::new();
+        let probe = *shared.link_probe.lock().unwrap_or_else(PoisonError::into_inner);
+        senkusha.probe = probe;
         let host = shared.host_addr.lock().unwrap_or_else(PoisonError::into_inner);
         let mut mtu_in = shared.mtu_in.load(Ordering::SeqCst);
         let mut mtu_out = shared.mtu_out.load(Ordering::SeqCst);
@@ -1427,7 +1450,15 @@ fn session_thread_func(
             None => Err(ChiakiError::Uninitialized),
         };
         drop(host);
+        *shared.link_probe_result.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(std::mem::take(&mut senkusha.probe_result));
 
+        if probe.calibrate_only {
+            shared.set_quit_reason(QuitReason::Stopped);
+            stop_and_join_ctrl(&ctrl);
+            quit(&shared);
+            return;
+        }
         if shared.lock_state().should_stop {
             stop_and_join_ctrl(&ctrl);
             quit(&shared);

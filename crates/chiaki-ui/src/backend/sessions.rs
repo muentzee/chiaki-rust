@@ -232,6 +232,7 @@ pub(crate) struct VideoSlot {
 const VIDEO_SLOT_CAP: usize = 16;
 
 struct VideoSample {
+    received: std::time::Instant,
     data: Vec<u8>,
     frames_lost: i32,
     frame_recovered: bool,
@@ -825,6 +826,7 @@ pub struct SessionManager {
     /// Shared-State der zuletzt gestoppten Session — [`Self::wait_stopped`]
     /// wartet hierauf (App-Ende: Teardown abwarten, siehe Modul-Doku).
     stopping: Arc<Mutex<Option<Arc<SessionShared>>>>,
+    nettest: super::nettest::NetTestHandle,
 }
 
 impl SessionManager {
@@ -835,6 +837,7 @@ impl SessionManager {
     ) -> Self {
         Self {
             settings,
+            nettest: super::nettest::NetTestHandle::new(events.clone()),
             events,
             current: Arc::new(Mutex::new(None)),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -852,6 +855,36 @@ impl SessionManager {
 
     fn feedback_sink(&self) -> Option<FeedbackSink> {
         lock(self.feedback.lock()).clone()
+    }
+
+    pub fn nettest(&self) -> &super::nettest::NetTestHandle {
+        &self.nettest
+    }
+
+    /// Starts the connection test: 1080p60 in the codec the user streams with.
+    /// The console allows one session at a time, so not during a stream.
+    pub fn start_nettest(&self, request: ConnectRequest) -> Result<(), &'static str> {
+        if self.active().is_some_and(|a| a.is_running()) {
+            return Err("串流進行中，先結束串流再測試。");
+        }
+        let (waker, wake_request) = (self.clone(), request.clone());
+        let settings = self.settings.clone();
+        self.nettest.start(
+            request.ps5,
+            move || waker.wake_before_session(&wake_request),
+            move |kbps| {
+                let mut info = build_connect_info(&request, &lock(settings.lock()))
+                    .map_err(|err| format!("設定無法使用：{err}"))?;
+                if request.ps5 {
+                    info.video_profile.width = 1920;
+                    info.video_profile.height = 1080;
+                }
+                info.video_profile.max_fps = 60;
+                info.video_profile.bitrate = kbps;
+                Ok(info)
+            },
+        );
+        Ok(())
     }
 
     /// Handle der aktiven Session (falls vorhanden).
@@ -888,6 +921,7 @@ impl SessionManager {
     /// kommen über den UiEvent-Stream.
     pub fn connect(&self, request: ConnectRequest) -> ChiakiResult<ActiveSession> {
         self.stop_current();
+        self.nettest.cancel_and_wait(Duration::from_secs(8));
 
         // Wake vor Session-Start (C++ connectToHost-Standby-Zweig): meldet
         // Discovery den Host im Standby, wird er aufgeweckt und auf Ready
@@ -905,9 +939,20 @@ impl SessionManager {
             self.psn_connect_phase(&psn.holepunch, &psn.duid, request.ps5)?;
         }
 
-        let connect_info = build_connect_info(&request, &settings)?;
+        let mut connect_info = build_connect_info(&request, &settings)?;
         let keyboard = keyboard_mapper_from_settings(&settings);
         let mut media = MediaSettings::from_settings(&request, &settings);
+
+        // HDR frames are 10 bit; NVIDIA VSR and the virtual camera take 8-bit
+        // NV12 only.
+        if media.codec.is_hdr() && media.nv_vsr {
+            media.nv_vsr = false;
+            media.hw_backend = hw_backend_from_setting(&settings.hw_decoder());
+            self.events.send(UiEvent::Toast(
+                ToastData::new(ToastKind::Warn, "VSR is off in HDR")
+                    .message("NVIDIA upscaling does not support HDR streams."),
+            ));
+        }
 
         // VSR-Verfügbarkeits-Gate (Rust-Erweiterung, kennt der C++-Client
         // nicht): Mit aktiviertem nv_vsr würde der GPU-Pfad unten zwingend
@@ -941,9 +986,14 @@ impl SessionManager {
         let gpu_sink_owner = {
             let want = settings.video_output();
             let use_gpu = match want.as_str() {
+                // Only the GPU sink can show HDR.
+                _ if media.codec.is_hdr() => true,
                 "cpu" => false,
                 "gpu" => true,
-                _ => media.nv_vsr || matches!(media.hw_backend, HwBackend::D3D11Va),
+                // "auto" decoder: D3D11VA works on every GPU vendor and keeps
+                // the picture on the GPU. The CPU path (read back, convert,
+                // upload again) costs several times the power.
+                _ => media.nv_vsr || matches!(media.hw_backend, HwBackend::D3D11Va | HwBackend::Auto),
             };
             if use_gpu {
                 let (w, h) = (
@@ -984,6 +1034,17 @@ impl SessionManager {
             }
         };
 
+        // Without the GPU sink nothing could display 10-bit frames: ask the
+        // console for SDR instead.
+        if media.codec.is_hdr() && media.gpu.is_none() {
+            media.codec = chiaki_core::Codec::H265;
+            connect_info.video_profile.codec = chiaki_core::Codec::H265;
+            self.events.send(UiEvent::Toast(
+                ToastData::new(ToastKind::Warn, "HDR unavailable")
+                    .message("GPU video output could not be started. Streaming in SDR."),
+            ));
+        }
+
         // Virtuelle Kamera (settings/virtualcam_enabled, HANDOFF §8):
         // Bei VSR läuft die Kamera im VSR-OUTPUT-Format — die Upscale-
         // Schärfe geht an Discord/OBS (User-Vorgabe; virtualcam_resolution
@@ -1007,7 +1068,13 @@ impl SessionManager {
                 CamResolution::from_ini_value(&settings.virtualcam_resolution()),
             )
         };
-        media.virtualcam = if settings.virtualcam_enabled() {
+        media.virtualcam = if settings.virtualcam_enabled() && media.codec.is_hdr() {
+            self.events.send(UiEvent::Toast(
+                ToastData::new(ToastKind::Warn, "Virtual camera is off in HDR")
+                    .message("Use H.265 without HDR to feed the virtual camera."),
+            ));
+            None
+        } else if settings.virtualcam_enabled() {
             match CamFeed::open(CamFeedConfig {
                 width: cam_w,
                 height: cam_h,
@@ -1036,7 +1103,7 @@ impl SessionManager {
             connect_info.video_profile.width,
             connect_info.video_profile.height,
             connect_info.video_profile.max_fps,
-            if connect_info.video_profile.codec.is_h265() { "H265" } else { "H264" },
+            connect_info.video_profile.codec,
             media.hw_backend,
             media.nv_vsr,
             media.nv_vsr_scale,
@@ -1152,6 +1219,7 @@ impl SessionManager {
     /// PSN-Holepunch-Connect-Phase (noch keine ActiveSession), wird diese —
     /// wie im C++ `psnCancel` — per `main_thread_cancel` abgebrochen.
     pub fn stop_current(&self) {
+        self.nettest.cancel();
         if let Some(holepunch) = lock(self.pending_holepunch.lock()).take() {
             // C++ psnCancel(true): Cancel-Flags + WebSocket-Thread stoppen.
             holepunch.main_thread_cancel(true);
@@ -1607,6 +1675,7 @@ impl SessionCallbacks for BridgeCallbacks {
         }
         // 1-Slot-Queue: immer nur der letzte Frame (Drop-Oldest).
         self.shared.video_slot.push(VideoSample {
+            received: std::time::Instant::now(),
             data: frame.data.to_vec(),
             frames_lost: frame.frames_lost,
             frame_recovered: frame.frame_recovered,
@@ -2023,6 +2092,9 @@ struct MediaTimings {
                 let frames_before = t.frames;
                 while let Some(sample) = session.shared_video_slot().pop() {
                     let Some(decoder) = decoder.as_mut() else { break };
+                    if let Some(gpu) = session.gpu.as_ref() {
+                        gpu.set_received(sample.received);
+                    }
                     let t0 = std::time::Instant::now();
                     let decoded = decoder.decode_sample(
                         &sample.data,
@@ -2391,7 +2463,14 @@ struct MediaTimings {
                                 // Render-Thread läuft in Einreihenfolge vor
                                 // jeder späteren Decode-Nutzung derselben
                                 // Surface (DecodedFrame-Vertrag).
-                                unsafe { gpu.submit_d3d11(texture, subresource) };
+                                unsafe {
+                                    gpu.submit_d3d11(
+                                        texture,
+                                        subresource,
+                                        (frame.width, frame.height),
+                                        frame.full_range,
+                                    )
+                                };
                                 presented_gpu = true;
                             }
                         }
@@ -2476,6 +2555,9 @@ struct MediaTimings {
                         // Presenter (GPUI-Atlas; Fallback nach Device-Lost).
                         match gpu_handle.as_ref() {
                             Some(gpu) if gpu_active => gpu.submit_cpu(out),
+                            // GPU lost mid-session: the CPU presenter would
+                            // show 10-bit data as noise.
+                            _ if out.ten_bit => {}
                             _ => session.presenter.set_frame(out),
                         }
                     }
@@ -2500,7 +2582,7 @@ struct MediaTimings {
                     let sink_line = gpu_handle.as_ref().map(|g| {
                         let s = g.stats_values();
                         format!(
-                            " | Sink: presented {}, uploads {}, d3d11-copies {}, rgba {}, drops {}, too-fast {}, dt-ema {} µs, dt {}..{} µs, jitter-ema {} µs",
+                            " | Sink: presented {}, uploads {}, d3d11-copies {}, rgba {}, drops {}, too-fast {}, dt-ema {} µs, dt {}..{} µs, jitter-ema {} µs, received→present {:?}, received→screen {:?}",
                             s.frames_presented,
                             s.cpu_uploads,
                             s.d3d11_copies,
@@ -2511,6 +2593,8 @@ struct MediaTimings {
                             s.present_dt_min_us,
                             s.present_dt_max_us,
                             s.present_jitter_ema_us,
+                            s.present_delay,
+                            s.screen_delay,
                         )
                     });
                     // Audio-Bilanz (HANDOFF P1): pushed vs. pulled je Fenster.
@@ -2648,7 +2732,7 @@ struct MediaTimings {
     /// [`NV12Frame`] (zeilenweise — die Quell-Planes haben NVDEC-Strides und
     /// liegen im FFmpeg-Frame-Pool, der nur bis zum nächsten decode gültig
     /// ist; siehe chiaki-media/decoder.rs Lifetime-Vertrag).
-    fn nv12_from_planes(frame: &DecodedFrame) -> ChiakiResult<NV12Frame> {
+    pub(crate) fn nv12_from_planes(frame: &DecodedFrame) -> ChiakiResult<NV12Frame> {
         let (w, h) = (frame.width, frame.height);
         let y_stride = frame.planes[0].stride;
         let uv_stride = frame.planes[1].stride;
@@ -2666,6 +2750,8 @@ struct MediaTimings {
             out.data[..y_len].copy_from_slice(y_src);
             out.data[y_len..].copy_from_slice(uv_src);
         }
+        out.ten_bit = frame.format == chiaki_media::FrameFormat::P010;
+        out.full_range = frame.full_range;
         Ok(out)
     }
 
@@ -3009,7 +3095,7 @@ mod tests {
         // Kapazitätsüberlauf wird Drop-Oldest gezählt.
         let slot = VideoSlot::new();
         for i in 0..8u8 {
-            assert!(slot.push(VideoSample { data: vec![i], frames_lost: 0, frame_recovered: false }));
+            assert!(slot.push(VideoSample { received: std::time::Instant::now(), data: vec![i], frames_lost: 0, frame_recovered: false }));
         }
         for i in 0..8u8 {
             assert_eq!(slot.pop().expect("FIFO-Ordnung").data, vec![i]);
@@ -3019,7 +3105,7 @@ mod tests {
 
         // Überlauf: älteste verworfen, Reihenfolge bleibt, Zähler stimmt.
         for i in 0..(VIDEO_SLOT_CAP + 4) as u8 {
-            slot.push(VideoSample { data: vec![i], frames_lost: 0, frame_recovered: false });
+            slot.push(VideoSample { received: std::time::Instant::now(), data: vec![i], frames_lost: 0, frame_recovered: false });
         }
         assert_eq!(slot.dropped(), 4);
         assert_eq!(slot.pop().unwrap().data, vec![4]);
