@@ -40,6 +40,27 @@ use crate::theme;
 
 use state::{Stage, StreamUiState, ZoomMode};
 
+/// Repaints the page once after `interval`. An earlier request replaces a
+/// pending later one; the superseded timer then does nothing.
+fn schedule_repaint(interval: std::time::Duration, cx: &mut Context<AppShell>) {
+    let due = std::time::Instant::now() + interval;
+    let state = cx.global_mut::<StreamUiState>();
+    if state.repaint_due.is_some_and(|pending| pending <= due) {
+        return;
+    }
+    state.repaint_due = Some(due);
+    cx.spawn(async move |shell, cx| {
+        cx.background_executor().timer(interval).await;
+        let _ = shell.update(cx, |_shell, cx| {
+            if cx.try_global::<StreamUiState>().is_some_and(|s| s.repaint_due == Some(due)) {
+                cx.global_mut::<StreamUiState>().repaint_due = None;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
 /// Seiten-Einstieg (bindende Signatur, CONTRACT-UI §5).
 pub fn page(
     shell: &mut AppShell,
@@ -48,7 +69,15 @@ pub fn page(
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let _created = state::ensure_and_tick(shell, host.clone(), window, cx);
-    cx.notify(); // Loop am Laufen halten (Repaint → RAF → Render …)
+    // With the GPU sink the video does not pass through this window, and
+    // controller input has its own thread: only the HUD numbers change here, so
+    // a few repaints per second are enough (each one costs a full scene render).
+    let slow = cx.global::<StreamUiState>().repaint_interval();
+    if let Some(interval) = slow {
+        schedule_repaint(interval, cx);
+    } else {
+        cx.notify(); // Loop am Laufen halten (Repaint → RAF → Render …)
+    }
     // Video-/Input-Loop: gpui-dokumentierter Pfad für kontinuierliches
     // Repainting (spike-s1-results.md „API-Annahmen"). Render-Rate-Cap:
     // auf 240-Hz-Monitoren frisst jedes RAF eine komplette Szenen-Renderung
@@ -63,7 +92,7 @@ pub fn page(
             (false, Some(std::time::Duration::from_millis(12) - elapsed))
         }
     };
-    {
+    if slow.is_none() {
         let state = cx.global_mut::<StreamUiState>();
         state.last_render = std::time::Instant::now();
         if request_raf {
@@ -116,24 +145,29 @@ pub fn page(
         shell.navigate(Route::Home, cx);
     });
     let on_options = cx.listener(|_shell, _ev, _window, cx| {
+        cx.notify();
         if cx.has_global::<StreamUiState>() {
             cx.global_mut::<StreamUiState>().toggle_panel();
         }
     });
     let on_disconnect = cx.listener(|shell, _ev, _window, cx| {
+        cx.notify();
         dialogs::push_disconnect_confirm(shell, cx);
     });
     let on_goto_bed = cx.listener(|_shell, _ev, _window, cx| {
+        cx.notify();
         if cx.has_global::<StreamUiState>() {
             cx.global_mut::<StreamUiState>().goto_bed();
         }
     });
     let on_mic = cx.listener(|_shell, _ev, _window, cx| {
+        cx.notify();
         if cx.has_global::<StreamUiState>() {
             cx.global_mut::<StreamUiState>().toggle_mic();
         }
     });
     let on_zoom = cx.listener(|_shell, _ev, _window, cx| {
+        cx.notify();
         if cx.has_global::<StreamUiState>() {
             cx.global_mut::<StreamUiState>().cycle_zoom();
         }
@@ -172,6 +206,7 @@ pub fn page(
             refocus(cx, window);
         }
         if consumed {
+            cx.notify();
             cx.stop_propagation();
         }
     });

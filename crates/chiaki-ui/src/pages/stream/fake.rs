@@ -69,6 +69,12 @@ fn run(
     gpu: Option<GpuSinkHandle>,
     mut cam: Option<CamFeed>,
 ) {
+    if let Some(path) = std::env::var_os("CHIAKI_UI_FAKE_FILE") {
+        match std::fs::read(&path) {
+            Ok(data) => return replay_file(&data, presenter, telemetry, stop, connected, gpu),
+            Err(err) => tracing::error!("CHIAKI_UI_FAKE_FILE {path:?}: {err}"),
+        }
+    }
     let started = Instant::now();
     let mut pin_sent = false;
     let mut frame_index: u64 = 0;
@@ -145,6 +151,90 @@ fn run(
         std::thread::sleep(frame_period);
     }
     tracing::info!("Fake-Stream-Thread beendet");
+}
+
+/// Splits an Annex B HEVC stream at its access unit delimiters (NAL type 35).
+fn access_units(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<usize> = (0..data.len().saturating_sub(4))
+        .filter(|&i| data[i..i + 3] == [0, 0, 1] && (data[i + 3] >> 1) & 0x3f == 35)
+        .collect();
+    starts.push(data.len());
+    starts.windows(2).map(|w| &data[w[0]..w[1]]).collect()
+}
+
+/// `CHIAKI_UI_FAKE_FILE=<clip.h265>`: loops an HEVC clip (with access unit
+/// delimiters, 8 or 10 bit) at 60 fps through the same decoder and display
+/// path as a real session — for measuring load and checking HDR without a
+/// console.
+fn replay_file(
+    data: &[u8],
+    presenter: VideoPresenter,
+    telemetry: Arc<StreamTelemetry>,
+    stop: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
+    gpu: Option<GpuSinkHandle>,
+) {
+    use chiaki_media::decoder::{Decoder, DecoderOpts, FrameMemory, HwBackend};
+    let units = access_units(data);
+    let (backend, opts) = match &gpu {
+        Some(g) => (
+            HwBackend::D3D11Va,
+            DecoderOpts {
+                raw_hw_output: true,
+                d3d11_device: g.d3d11_device_addref(),
+                d3d11_device_context: g.d3d11_context_addref(),
+            },
+        ),
+        None => (HwBackend::Auto, DecoderOpts::default()),
+    };
+    // The HDR codec accepts 8-bit clips as well.
+    let mut decoder = match Decoder::new_opts(chiaki_core::Codec::H265Hdr, backend, FPS, opts) {
+        Ok(d) => d,
+        Err(err) => return tracing::error!("Replay: decoder failed: {err:?}"),
+    };
+    *telemetry.decoder_backend.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(decoder.used_hw_backend().map_or("Software".into(), |b| format!("{b:?}")));
+    connected.store(true, Ordering::Relaxed);
+    let started = Instant::now();
+    for (n, unit) in units.iter().cycle().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let due = started + Duration::from_micros(n as u64 * 1_000_000 / u64::from(FPS));
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        telemetry.video_bytes.fetch_add(unit.len() as u64, Ordering::Relaxed);
+        telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let frame = match decoder.decode_packet(unit) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::warn!("Replay: {err:?}");
+                continue;
+            }
+        };
+        match (frame.memory, &gpu) {
+            (FrameMemory::D3d11Texture { texture, subresource }, Some(g)) => unsafe {
+                // SAFETY: decoded on the sink's own device.
+                let size = (frame.width, frame.height);
+                g.submit_d3d11(texture, subresource, size, frame.full_range);
+            },
+            _ => match crate::backend::sessions::media::nv12_from_planes(&frame) {
+                Ok(out) => match &gpu {
+                    Some(g) => g.submit_cpu(out),
+                    None if out.ten_bit => {}
+                    None => presenter.set_frame(out),
+                },
+                Err(err) => tracing::error!("Replay: {err:?}"),
+            },
+        }
+        telemetry.media_frame_us.store(t0.elapsed().as_micros() as u32, Ordering::Relaxed);
+        if n > 0 && n % 600 == 0 {
+            if let Some(g) = &gpu {
+                tracing::info!("Replay: {} fed, sink {:?}", n, g.stats_values());
+            }
+        }
+    }
 }
 
 /// Erzeugt einen NV12-Frame: animierter Diagonal-Luma-Gradient, ein

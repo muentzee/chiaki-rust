@@ -41,6 +41,7 @@ fn synthetic_nv12_frame(w: u32, h: u32) -> (Vec<u8>, chiaki_media::DecodedFrame)
         width: w,
         height: h,
         format: FrameFormat::Nv12,
+        full_range: false,
         planes: [
             Plane {
                 data: base,

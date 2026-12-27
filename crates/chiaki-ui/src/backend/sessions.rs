@@ -905,9 +905,20 @@ impl SessionManager {
             self.psn_connect_phase(&psn.holepunch, &psn.duid, request.ps5)?;
         }
 
-        let connect_info = build_connect_info(&request, &settings)?;
+        let mut connect_info = build_connect_info(&request, &settings)?;
         let keyboard = keyboard_mapper_from_settings(&settings);
         let mut media = MediaSettings::from_settings(&request, &settings);
+
+        // HDR frames are 10 bit; NVIDIA VSR and the virtual camera take 8-bit
+        // NV12 only.
+        if media.codec.is_hdr() && media.nv_vsr {
+            media.nv_vsr = false;
+            media.hw_backend = hw_backend_from_setting(&settings.hw_decoder());
+            self.events.send(UiEvent::Toast(
+                ToastData::new(ToastKind::Warn, "VSR is off in HDR")
+                    .message("NVIDIA upscaling does not support HDR streams."),
+            ));
+        }
 
         // VSR-Verfügbarkeits-Gate (Rust-Erweiterung, kennt der C++-Client
         // nicht): Mit aktiviertem nv_vsr würde der GPU-Pfad unten zwingend
@@ -941,9 +952,14 @@ impl SessionManager {
         let gpu_sink_owner = {
             let want = settings.video_output();
             let use_gpu = match want.as_str() {
+                // Only the GPU sink can show HDR.
+                _ if media.codec.is_hdr() => true,
                 "cpu" => false,
                 "gpu" => true,
-                _ => media.nv_vsr || matches!(media.hw_backend, HwBackend::D3D11Va),
+                // "auto" decoder: D3D11VA works on every GPU vendor and keeps
+                // the picture on the GPU. The CPU path (read back, convert,
+                // upload again) costs several times the power.
+                _ => media.nv_vsr || matches!(media.hw_backend, HwBackend::D3D11Va | HwBackend::Auto),
             };
             if use_gpu {
                 let (w, h) = (
@@ -984,6 +1000,17 @@ impl SessionManager {
             }
         };
 
+        // Without the GPU sink nothing could display 10-bit frames: ask the
+        // console for SDR instead.
+        if media.codec.is_hdr() && media.gpu.is_none() {
+            media.codec = chiaki_core::Codec::H265;
+            connect_info.video_profile.codec = chiaki_core::Codec::H265;
+            self.events.send(UiEvent::Toast(
+                ToastData::new(ToastKind::Warn, "HDR unavailable")
+                    .message("GPU video output could not be started. Streaming in SDR."),
+            ));
+        }
+
         // Virtuelle Kamera (settings/virtualcam_enabled, HANDOFF §8):
         // Bei VSR läuft die Kamera im VSR-OUTPUT-Format — die Upscale-
         // Schärfe geht an Discord/OBS (User-Vorgabe; virtualcam_resolution
@@ -1007,7 +1034,13 @@ impl SessionManager {
                 CamResolution::from_ini_value(&settings.virtualcam_resolution()),
             )
         };
-        media.virtualcam = if settings.virtualcam_enabled() {
+        media.virtualcam = if settings.virtualcam_enabled() && media.codec.is_hdr() {
+            self.events.send(UiEvent::Toast(
+                ToastData::new(ToastKind::Warn, "Virtual camera is off in HDR")
+                    .message("Use H.265 without HDR to feed the virtual camera."),
+            ));
+            None
+        } else if settings.virtualcam_enabled() {
             match CamFeed::open(CamFeedConfig {
                 width: cam_w,
                 height: cam_h,
@@ -1036,7 +1069,7 @@ impl SessionManager {
             connect_info.video_profile.width,
             connect_info.video_profile.height,
             connect_info.video_profile.max_fps,
-            if connect_info.video_profile.codec.is_h265() { "H265" } else { "H264" },
+            connect_info.video_profile.codec,
             media.hw_backend,
             media.nv_vsr,
             media.nv_vsr_scale,
@@ -2391,7 +2424,14 @@ struct MediaTimings {
                                 // Render-Thread läuft in Einreihenfolge vor
                                 // jeder späteren Decode-Nutzung derselben
                                 // Surface (DecodedFrame-Vertrag).
-                                unsafe { gpu.submit_d3d11(texture, subresource) };
+                                unsafe {
+                                    gpu.submit_d3d11(
+                                        texture,
+                                        subresource,
+                                        (frame.width, frame.height),
+                                        frame.full_range,
+                                    )
+                                };
                                 presented_gpu = true;
                             }
                         }
@@ -2476,6 +2516,9 @@ struct MediaTimings {
                         // Presenter (GPUI-Atlas; Fallback nach Device-Lost).
                         match gpu_handle.as_ref() {
                             Some(gpu) if gpu_active => gpu.submit_cpu(out),
+                            // GPU lost mid-session: the CPU presenter would
+                            // show 10-bit data as noise.
+                            _ if out.ten_bit => {}
                             _ => session.presenter.set_frame(out),
                         }
                     }
@@ -2648,7 +2691,7 @@ struct MediaTimings {
     /// [`NV12Frame`] (zeilenweise — die Quell-Planes haben NVDEC-Strides und
     /// liegen im FFmpeg-Frame-Pool, der nur bis zum nächsten decode gültig
     /// ist; siehe chiaki-media/decoder.rs Lifetime-Vertrag).
-    fn nv12_from_planes(frame: &DecodedFrame) -> ChiakiResult<NV12Frame> {
+    pub(crate) fn nv12_from_planes(frame: &DecodedFrame) -> ChiakiResult<NV12Frame> {
         let (w, h) = (frame.width, frame.height);
         let y_stride = frame.planes[0].stride;
         let uv_stride = frame.planes[1].stride;
@@ -2666,6 +2709,8 @@ struct MediaTimings {
             out.data[..y_len].copy_from_slice(y_src);
             out.data[y_len..].copy_from_slice(uv_src);
         }
+        out.ten_bit = frame.format == chiaki_media::FrameFormat::P010;
+        out.full_range = frame.full_range;
         Ok(out)
     }
 

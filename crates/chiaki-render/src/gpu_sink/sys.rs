@@ -24,31 +24,38 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11ClassLinkage, ID3D11DepthStencilView, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11Buffer, ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_BUFFER_DESC,
     D3D11_COMPARISON_ALWAYS, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
     D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
     D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1,
-    DXGI_CREATE_FACTORY_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE,
+    CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory2, IDXGIOutput, IDXGIOutput6, IDXGISwapChain1,
+    IDXGISwapChain3, DXGI_CREATE_FACTORY_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
-    GetClientRect, IsWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    GetClientRect, GetWindow, GW_HWNDNEXT, IsWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HMENU, HWND_BOTTOM, LWA_COLORKEY, MSG, SET_WINDOW_POS_FLAGS,
     SHOW_WINDOW_CMD, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -172,6 +179,11 @@ pub fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
     }
 }
 
+/// Is `hwnd` the next window below `anchor` in the Z order?
+pub fn is_directly_below(hwnd: HWND, anchor: HWND) -> bool {
+    unsafe { GetWindow(anchor, GW_HWNDNEXT).is_ok_and(|next| next == hwnd) }
+}
+
 /// Positioniert `hwnd` an (x, y, w, h) und direkt UNTERHALB von `anchor`
 /// (gpui-Overlay-Fenster) in der Z-Ordnung (hAnchor precedes in Z-Order).
 /// No-Op, wenn eins der beiden Handles schon tot ist (Teardown-Race).
@@ -270,6 +282,90 @@ pub struct D3d11 {
     pub rasterizer: ID3D11RasterizerState,
     pub width: u32,
     pub height: u32,
+    /// Swapchain currently outputs HDR10 (10 bit, PQ, BT.2020) instead of SDR.
+    pub hdr: bool,
+}
+
+/// Tells whether the monitor showing the sink window is in HDR mode. The DXGI
+/// factory is kept and only recreated once Windows reports it as outdated
+/// (monitor plugged in/out, HDR switched on/off).
+#[derive(Default)]
+pub struct HdrProbe {
+    factory: Option<IDXGIFactory2>,
+    monitor: HMONITOR,
+    hdr: bool,
+}
+
+impl HdrProbe {
+    pub fn is_hdr(&mut self, hwnd: HWND) -> bool {
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let current = self.factory.as_ref().is_some_and(|f| f.IsCurrent().as_bool());
+            if !current || monitor != self.monitor {
+                if !current {
+                    self.factory = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok();
+                }
+                self.monitor = monitor;
+                self.hdr = self.factory.as_ref().is_some_and(|f| monitor_is_hdr(f, monitor));
+            }
+        }
+        self.hdr
+    }
+}
+
+unsafe fn monitor_is_hdr(factory: &IDXGIFactory2, monitor: HMONITOR) -> bool {
+    let mut a = 0;
+    while let Ok(adapter) = factory.EnumAdapters1(a) {
+        let mut o = 0;
+        while let Ok(output) = adapter.EnumOutputs(o) {
+            if let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) {
+                if desc.Monitor == monitor {
+                    tracing::info!(
+                        "GPU sink: monitor colour space {}, {} bit, peak {} nits",
+                        desc.ColorSpace.0,
+                        desc.BitsPerColor,
+                        desc.MaxLuminance
+                    );
+                    return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                }
+            }
+            o += 1;
+        }
+        a += 1;
+    }
+    false
+}
+
+/// Switches the swapchain between SDR (BGRA8, BT.709) and HDR10. If HDR10 is
+/// refused, the swapchain goes back to SDR and an error is returned.
+pub fn set_hdr_output(d3d: &mut D3d11, hdr: bool) -> SysResult<()> {
+    let result = switch_output(d3d, hdr);
+    if hdr && result.is_err() {
+        switch_output(d3d, false)?;
+    }
+    result
+}
+
+fn switch_output(d3d: &mut D3d11, hdr: bool) -> SysResult<()> {
+    let (format, space) = if hdr {
+        (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    } else {
+        (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+    };
+    unsafe {
+        d3d.render_target = None;
+        d3d.context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+        d3d.swap_chain.ResizeBuffers(0, d3d.width, d3d.height, format, DXGI_SWAP_CHAIN_FLAG(0))?;
+        d3d.render_target = create_backbuffer_view(&d3d.device, &d3d.swap_chain)?;
+        let sc3: IDXGISwapChain3 = d3d.swap_chain.cast()?;
+        let support = sc3.CheckColorSpaceSupport(space)?;
+        if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 {
+            return Err(SysError::Message(format!("colour space {} not presentable", space.0)));
+        }
+        sc3.SetColorSpace1(space)?;
+    }
+    d3d.hdr = hdr;
+    Ok(())
 }
 
 /// Device + FLIP_DISCARD-Swapchain für das Sink-Fenster (BGRA8; Present mit
@@ -344,6 +440,7 @@ pub fn create_device_and_swapchain(hwnd: HWND, width: u32, height: u32) -> SysRe
             rasterizer,
             width,
             height,
+            hdr: false,
         })
     }
 }
@@ -384,20 +481,30 @@ pub fn resize_swap_chain(d3d: &mut D3d11, width: u32, height: u32) -> SysResult<
     Ok(())
 }
 
-/// NV12-Shader-Input-Textur (Y-Plane = Subresource 0, UV-Plane = Subresource 1).
+/// NV12- bzw. P010-Shader-Input-Textur. In D3D11 the two planes share ONE
+/// subresource (separate plane subresources only exist in D3D12); the view
+/// format selects the plane.
 pub struct Nv12Texture {
     pub texture: ID3D11Texture2D,
+    pub ten_bit: bool,
     pub srv_y: ID3D11ShaderResourceView,
     pub srv_uv: ID3D11ShaderResourceView,
 }
 
-pub fn create_nv12_texture(device: &ID3D11Device, width: u32, height: u32) -> SysResult<Nv12Texture> {
+pub fn create_nv12_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    ten_bit: bool,
+) -> SysResult<Nv12Texture> {
+    // 4:2:0 textures need even dimensions.
+    let (width, height) = (width.next_multiple_of(2), height.next_multiple_of(2));
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -428,9 +535,14 @@ pub fn create_nv12_texture(device: &ID3D11Device, width: u32, height: u32) -> Sy
         unsafe { device.CreateShaderResourceView(&texture, Some(&srv_desc), Some(&mut srv))? };
         Ok(srv.ok_or_else(|| SysError::Message("CreateShaderResourceView(NV12): null".into()))?)
     };
-    let srv_y = srv_for(DXGI_FORMAT_R8_UNORM)?;
-    let srv_uv = srv_for(DXGI_FORMAT_R8G8_UNORM)?;
-    Ok(Nv12Texture { texture, srv_y, srv_uv })
+    let (y_fmt, uv_fmt) = if ten_bit {
+        (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+    } else {
+        (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+    };
+    let srv_y = srv_for(y_fmt)?;
+    let srv_uv = srv_for(uv_fmt)?;
+    Ok(Nv12Texture { texture, ten_bit, srv_y, srv_uv })
 }
 
 /// RGBA8-Shader-Input-Textur (DXGI_FORMAT_R8G8B8A8_UNORM) — Ziel des CUDA-
@@ -468,7 +580,9 @@ pub fn create_rgba_texture(device: &ID3D11Device, width: u32, height: u32) -> Sy
     Ok(RgbaTexture { texture, srv })
 }
 
-/// Ein NV12-Frame in die NV12-Textur hochladen (UpdateSubresource, zwei Planes).
+/// Ein NV12-/P010-Frame hochladen. Both planes go up in one call: D3D11 expects
+/// the UV rows right behind the Y rows with the same stride, so frames with
+/// another layout are repacked first.
 ///
 /// # Safety
 /// `tex` muss vom `context`-Device stammen; die Slices müssen mindestens
@@ -494,30 +608,32 @@ pub unsafe fn update_nv12(
             uv_stride * uv_rows
         )));
     }
-    let y_box = D3D11_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: width,
-        bottom: height,
-        back: 1,
+    let (y, uv) = (&y[..y_stride * y_rows], &uv[..uv_stride * uv_rows]);
+    let packed;
+    let src = if y_stride == uv_stride && y.as_ptr_range().end == uv.as_ptr() {
+        y.as_ptr()
+    } else {
+        let mut buf = Vec::with_capacity(y_stride * (y_rows + uv_rows));
+        buf.extend_from_slice(y);
+        let n = uv_stride.min(y_stride);
+        for row in uv.chunks_exact(uv_stride) {
+            buf.extend_from_slice(&row[..n]);
+            buf.resize(buf.len() + y_stride - n, 0);
+        }
+        packed = buf;
+        packed.as_ptr()
     };
-    context.UpdateSubresource(tex, 0, Some(&y_box), y.as_ptr().cast(), y_stride as u32, 0);
-    let uv_box = D3D11_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: width,
-        bottom: uv_rows as u32,
-        back: 1,
-    };
-    context.UpdateSubresource(tex, 1, Some(&uv_box), uv.as_ptr().cast(), uv_stride as u32, 0);
+    let bounds =
+        D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
+    context.UpdateSubresource(tex, 0, Some(&bounds), src.cast(), y_stride as u32, 0);
     Ok(())
 }
 
 /// GPU-GPU-Kopie aus einer FFmpeg-D3D11VA-Textur-ARRAY-Quelle in unsere
 /// NV12-Textur (kein CPU-Roundtrip). `array_index` = Textur-Array-Index des
-/// Frames (FFmpeg: `frame->data[1] as isize`).
+/// Frames (FFmpeg: `frame->data[1] as isize`). Only the visible `width`×`height`
+/// is copied: HEVC decode surfaces are padded to a multiple of 128 rows (1152
+/// for 1080p) and the padding must not reach the screen.
 ///
 /// # Safety
 /// `src`/`dst` müssen Texturen DESSELBEN Devices sein (Decoder teilt den
@@ -528,11 +644,24 @@ pub unsafe fn copy_d3d11_nv12(
     src: &ID3D11Texture2D,
     array_index: u32,
     dst: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
 ) {
-    // Planar-Formate zählen jede Plane als eigenen Subresource:
-    // subresource = arraySlice * planeCount + plane (planeCount = 2 für NV12).
-    context.CopySubresourceRegion(dst, 0, 0, 0, 0, src, array_index * 2, None);
-    context.CopySubresourceRegion(dst, 1, 0, 0, 0, src, array_index * 2 + 1, None);
+    let bounds = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width.next_multiple_of(2),
+        bottom: height.next_multiple_of(2),
+        back: 1,
+    };
+    // One subresource per array slice (single mip level), both planes included.
+    context.CopySubresourceRegion(dst, 0, 0, 0, 0, src, array_index, Some(&bounds));
+}
+
+/// Is this (decoder) texture 10-bit P010?
+pub fn is_ten_bit(desc: &D3D11_TEXTURE2D_DESC) -> bool {
+    desc.Format == DXGI_FORMAT_P010
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +708,58 @@ float4 main(VSOut i) : SV_Target {
 }
 "#;
 
+/// P010 (BT.2020 non-constant luminance, PQ) → HDR10 back buffer, or with
+/// `TONEMAP` → SDR BT.709 for monitors that are not in HDR mode.
+///
+/// Tone mapping: 203 nits (HDR reference white, BT.2408) becomes SDR white
+/// before roll-off; everything above the knee is compressed up to 1000 nits.
+/// The curve works on the largest channel so hues stay stable.
+const PS_P010_SRC: &str = r#"
+Texture2D    yTex    : register(t0);
+Texture2D    uvTex   : register(t1);
+SamplerState linSamp : register(s0);
+cbuffer Levels : register(b0) {
+    float yOff; float yMul; float cOff; float cMul; // in 10-bit code values
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+float3 pqToNits(float3 e) {
+    float3 p = pow(saturate(e), 1.0 / 78.84375);
+    return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
+}
+
+float4 main(VSOut i) : SV_Target {
+    // 16-bit UNORM → 10-bit code value: x * 65535 / 64.
+    float  y = (yTex.Sample(linSamp, i.uv).r * 1023.984375 - yOff) * yMul;
+    float2 c = (uvTex.Sample(linSamp, i.uv).rg * 1023.984375 - cOff) * cMul;
+    float3 pq = saturate(float3(y + 1.4746 * c.y,
+                                y - 0.164553 * c.x - 0.571353 * c.y,
+                                y + 1.8814 * c.x));
+#ifdef TONEMAP
+    float3 l = pqToNits(pq) / 203.0;
+    float3 rgb = float3(dot(l, float3( 1.660491, -0.587641, -0.072850)),
+                        dot(l, float3(-0.124550,  1.132900, -0.008349)),
+                        dot(l, float3(-0.018151, -0.100579,  1.118730)));
+    rgb = max(rgb, 0.0);
+    const float knee = 0.6;
+    const float peak = (1000.0 / 203.0 - knee) / (1.0 - knee);
+    float m = max(rgb.r, max(rgb.g, rgb.b));
+    if (m > knee) {
+        float t = (m - knee) / (1.0 - knee);
+        float o = knee + (1.0 - knee) * min(t / (t + 1.0) * (peak + 1.0) / peak, 1.0);
+        rgb *= o / m;
+    }
+    return float4(pow(saturate(rgb), 1.0 / 2.2), 1.0);
+#else
+    return float4(pq, 1.0);
+#endif
+}
+"#;
+
 /// VSR-Interop-Pfad: R8G8B8A8-Textur mit NVCV_RGBA-Bytes — direktes Sampling,
 /// kein Swizzle (siehe create_rgba_texture-Kommentar).
 const PS_RGBA_PASSTHROUGH_SRC: &str = r#"
@@ -600,6 +781,12 @@ pub struct Shaders {
     pub vs: ID3D11VertexShader,
     pub ps_nv12: ID3D11PixelShader,
     pub ps_bgra: ID3D11PixelShader,
+    /// P010 → HDR10 output.
+    pub ps_p010_hdr: ID3D11PixelShader,
+    /// P010 → SDR output (tone mapped).
+    pub ps_p010_sdr: ID3D11PixelShader,
+    /// `Levels` of the P010 shaders: `[limited range, full range]`.
+    levels: [ID3D11Buffer; 2],
     pub sampler: ID3D11SamplerState,
 }
 
@@ -665,6 +852,38 @@ pub fn create_shaders(device: &ID3D11Device) -> SysResult<Shaders> {
             Some(&mut ps_bgra),
         )?;
 
+        let pixel_shader = |src: &str| -> SysResult<ID3D11PixelShader> {
+            let blob = compile(src, "ps_5_0")?;
+            let code = std::slice::from_raw_parts(
+                blob.GetBufferPointer() as *const u8,
+                blob.GetBufferSize(),
+            );
+            let mut ps: Option<ID3D11PixelShader> = None;
+            device.CreatePixelShader(code, None::<&ID3D11ClassLinkage>, Some(&mut ps))?;
+            ps.ok_or_else(|| SysError::Message("CreatePixelShader(p010): null".into()))
+        };
+        let ps_p010_hdr = pixel_shader(PS_P010_SRC)?;
+        let ps_p010_sdr = pixel_shader(&format!("#define TONEMAP\n{PS_P010_SRC}"))?;
+        let levels_buffer = |v: [f32; 4]| -> SysResult<ID3D11Buffer> {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: v.as_ptr().cast(),
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D11Buffer> = None;
+            device.CreateBuffer(&desc, Some(&init), Some(&mut buf))?;
+            buf.ok_or_else(|| SysError::Message("CreateBuffer(levels): null".into()))
+        };
+        let levels = [
+            levels_buffer([64.0, 1.0 / 876.0, 512.0, 1.0 / 896.0])?,
+            levels_buffer([0.0, 1.0 / 1023.0, 512.0, 1.0 / 1023.0])?,
+        ];
+
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -686,6 +905,9 @@ pub fn create_shaders(device: &ID3D11Device) -> SysResult<Shaders> {
                 .ok_or_else(|| SysError::Message("CreatePixelShader(nv12): null".into()))?,
             ps_bgra: ps_bgra
                 .ok_or_else(|| SysError::Message("CreatePixelShader(bgra): null".into()))?,
+            ps_p010_hdr,
+            ps_p010_sdr,
+            levels,
             sampler: sampler.ok_or_else(|| SysError::Message("CreateSamplerState: null".into()))?,
         })
     }
@@ -695,6 +917,12 @@ pub fn create_shaders(device: &ID3D11Device) -> SysResult<Shaders> {
 /// RGBA (VSR-Interop, direktes Sampling).
 pub enum DrawSource<'a> {
     Nv12(&'a ID3D11ShaderResourceView, &'a ID3D11ShaderResourceView),
+    /// HDR (Y/UV views of a P010 texture).
+    P010 {
+        y: &'a ID3D11ShaderResourceView,
+        uv: &'a ID3D11ShaderResourceView,
+        full_range: bool,
+    },
     Rgba(&'a ID3D11ShaderResourceView),
 }
 
@@ -728,8 +956,29 @@ pub fn draw_and_present(
     zoom_factor: f32,
     sync_interval: u32,
 ) -> SysResult<()> {
+    if let Some(rtv) = &d3d.render_target {
+        draw(d3d, shaders, rtv, (d3d.width, d3d.height), d3d.hdr, source, video_size, zoom, zoom_factor);
+    }
+    unsafe { d3d.swap_chain.Present(sync_interval, DXGI_PRESENT(0)).ok()? };
+    Ok(())
+}
+
+/// Draws one frame into `rtv` (the back buffer, or an offscreen texture in
+/// tests). `hdr` = the target takes HDR10 values.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    d3d: &D3d11,
+    shaders: &Shaders,
+    rtv: &ID3D11RenderTargetView,
+    target: (u32, u32),
+    hdr: bool,
+    source: DrawSource<'_>,
+    video_size: (u32, u32),
+    zoom: ZoomMode,
+    zoom_factor: f32,
+) {
     let (vw, vh) = (video_size.0.max(1) as f32, video_size.1.max(1) as f32);
-    let (ww, wh) = (d3d.width.max(1) as f32, d3d.height.max(1) as f32);
+    let (ww, wh) = (target.0.max(1) as f32, target.1.max(1) as f32);
 
     // Viewport-Mathe wie VideoSurface.paint (Fit/Zoom/Stretch).
     let (vp_x, vp_y, vp_w, vp_h) = match zoom {
@@ -752,7 +1001,7 @@ pub fn draw_and_present(
 
     unsafe {
         let black = [0.0f32, 0.0, 0.0, 1.0];
-        if let Some(rtv) = &d3d.render_target {
+        {
             d3d.context.ClearRenderTargetView(rtv, &black);
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: vp_x,
@@ -765,8 +1014,8 @@ pub fn draw_and_present(
             let scissor = RECT {
                 left: 0,
                 top: 0,
-                right: d3d.width as i32,
-                bottom: d3d.height as i32,
+                right: target.0 as i32,
+                bottom: target.1 as i32,
             };
             d3d.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
@@ -777,6 +1026,8 @@ pub fn draw_and_present(
             d3d.context.VSSetShader(Some(&shaders.vs), None);
             let ps = match source {
                 DrawSource::Nv12(..) => &shaders.ps_nv12,
+                DrawSource::P010 { .. } if hdr => &shaders.ps_p010_hdr,
+                DrawSource::P010 { .. } => &shaders.ps_p010_sdr,
                 DrawSource::Rgba(..) => &shaders.ps_bgra,
             };
             d3d.context.PSSetShader(Some(ps), None);
@@ -786,6 +1037,12 @@ pub fn draw_and_present(
                     d3d.context
                         .PSSetShaderResources(0, Some(&[Some(srv_y.clone()), Some(srv_uv.clone())]));
                 }
+                DrawSource::P010 { y, uv, full_range } => {
+                    let levels = shaders.levels[full_range as usize].clone();
+                    d3d.context.PSSetConstantBuffers(0, Some(&[Some(levels)]));
+                    d3d.context
+                        .PSSetShaderResources(0, Some(&[Some(y.clone()), Some(uv.clone())]));
+                }
                 DrawSource::Rgba(srv) => {
                     d3d.context
                         .PSSetShaderResources(0, Some(&[Some(srv.clone()), None]));
@@ -794,9 +1051,7 @@ pub fn draw_and_present(
             d3d.context.Draw(3, 0);
             d3d.context.Flush();
         }
-        d3d.swap_chain.Present(sync_interval, DXGI_PRESENT(0)).ok()?;
     }
-    Ok(())
 }
 
 /// Device-Removed-Grund abfragen (für Log/Fallback). `None` = Device ok.

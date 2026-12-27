@@ -483,7 +483,12 @@ fn phase_d3d11va(seconds: u64, shared: &Arc<OverlayShared>) -> PhaseOutcome {
                 // der Sink; DecodedFrame-Vertrag: gültig bis zum nächsten
                 // Decode — die Kopie im Render-Thread läuft in Einreihenfolge
                 // VOR jeder späteren Decode-Nutzung derselben Surface).
-                unsafe { handle_for_cb.submit_d3d11(texture, subresource) };
+                unsafe { handle_for_cb.submit_d3d11(
+                    texture,
+                    subresource,
+                    (frame.width, frame.height),
+                    frame.full_range,
+                ) };
                 true
             }
             other => {

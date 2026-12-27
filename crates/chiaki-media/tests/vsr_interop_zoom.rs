@@ -155,6 +155,7 @@ fn cpu_decoded_frame(w: u32, h: u32, buf: &[u8]) -> DecodedFrame {
         width: w,
         height: h,
         format: FrameFormat::Nv12,
+        full_range: false,
         planes: [
             Plane {
                 data: base,

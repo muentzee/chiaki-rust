@@ -34,6 +34,13 @@ pub const AV_NOPTS_VALUE: i64 = i64::MIN;
 pub const AV_PIX_FMT_YUV420P: c_int = 0;
 /// `AV_PIX_FMT_NV12` (Enum-Index 23).
 pub const AV_PIX_FMT_NV12: c_int = 23;
+/// `AV_PIX_FMT_YUV420P10LE` (software-decoded HEVC Main10).
+pub const AV_PIX_FMT_YUV420P10LE: c_int = 62;
+/// `AV_PIX_FMT_P010LE` (10 bit in the high bits of 16, Y + interleaved UV).
+/// Verified against the loaded DLL by `pix_fmt_constants_match_dll`.
+pub const AV_PIX_FMT_P010LE: c_int = 158;
+/// `AVCOL_RANGE_JPEG` (full range).
+pub const AVCOL_RANGE_JPEG: c_int = 2;
 /// `AV_PIX_FMT_NONE` = -1.
 pub const AV_PIX_FMT_NONE: c_int = -1;
 

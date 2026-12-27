@@ -47,6 +47,11 @@ pub struct NV12Frame {
     pub y_stride: usize,
     /// Zeilenabstand der UV-Plane in Bytes.
     pub uv_stride: usize,
+    /// HDR: samples are 16-bit little-endian P010 (10 bits in the high bits);
+    /// the strides stay in bytes. Only the GPU sink can display such frames.
+    pub ten_bit: bool,
+    /// Full-range levels (evaluated for `ten_bit` frames only).
+    pub full_range: bool,
     /// `y_stride * height` Bytes Y, danach `uv_stride * (height / 2)` Bytes UV.
     pub data: Vec<u8>,
 }
@@ -80,7 +85,7 @@ impl NV12Frame {
         if data.len() < y_len + uv_len {
             return Err(Error::InvalidDimensions { width, height });
         }
-        Ok(Self { width, height, y_stride, uv_stride, data })
+        Ok(Self { width, height, y_stride, uv_stride, ten_bit: false, full_range: false, data })
     }
 
     pub fn with_strides(
@@ -103,6 +108,8 @@ impl NV12Frame {
             height,
             y_stride,
             uv_stride,
+            ten_bit: false,
+            full_range: false,
             data: vec![0u8; y_len + uv_len],
         })
     }
@@ -142,6 +149,12 @@ impl NV12Frame {
             dst,
         )
     }
+}
+
+/// SMPTE ST 2084 (PQ) signal level, 0.0..=1.0, for a luminance in cd/m².
+pub fn pq_encode(nits: f64) -> f64 {
+    let y = (nits / 10_000.0).clamp(0.0, 1.0).powf(2610.0 / 16384.0);
+    ((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y)).powf(2523.0 / 32.0)
 }
 
 /// Geprüfte Parameter für die Konvertierung (einmal validieren, in Bands teilen).
